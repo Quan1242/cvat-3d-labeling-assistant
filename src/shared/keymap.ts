@@ -16,6 +16,8 @@ export const ACTIONS: ActionDef[] = [
   { id: 'size.unify', label: 'Đồng bộ size: áp kích thước frame đang chọn cho mọi keyframe (khi Dynamic size tắt)', defaults: [] },
   { id: 'kf.toggle', label: 'Khoá / mở khoá keyframe (frame đang trỏ chuột, không trỏ thì frame đang chọn)', defaults: ['k'] },
   { id: 'kf.unlockInner', label: 'Mở khoá keyframe ở giữa Phạm vi (giữ hai đầu mút, hoàn tác được)', defaults: ['alt+k'] },
+  { id: 'yaw.flipTrack', label: 'Xoay 180° (đảo ngược hướng yaw) cho toàn bộ keyframe của object đang mở', defaults: [] },
+  { id: 'yaw.flipRange', label: 'Xoay 180° cho các keyframe trong Phạm vi (hoặc frame đang chọn)', defaults: [] },
   { id: 'outside.from', label: '① Gắn keyframe outside / đưa trở lại (frame đang trỏ chuột, không trỏ thì frame đang chọn)', defaults: ['o'] },
   { id: 'outside.window', label: '② Current window: outside cho mọi frame có box trong cửa sổ đang hiển thị', defaults: ['ctrl+o'] },
   { id: 'outside.pick', label: '③ Select range: bấm tiêu đề hai cột để đặt outside cho cả khoảng (bấm lại để hủy)', defaults: ['ctrl+alt+o'] },

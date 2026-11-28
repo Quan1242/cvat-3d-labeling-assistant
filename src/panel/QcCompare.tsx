@@ -8,7 +8,7 @@ import { sym, useSymbols } from './symbolStore';
 
 /** Mã lỗi của file QC; nếu đã đổi ký hiệu hiển thị ở Threshold thì hiện "ký hiệu (mã gốc)", ví dụ L (K). */
 const kindLabel = (k: string) => (sym(k) === k ? k : `${sym(k)} (${k})`);
-import { useThresholdVersion } from './thresholdStore';
+import { useRules, useThresholdVersion } from './thresholdStore';
 
 const STATE_LABEL: Record<FlagState, string> = { open: 'còn lỗi', cleared: 'đã hết (tool)', ignore: 'bỏ qua', fixed: 'đã sửa' };
 const STATE_COLOR: Record<FlagState, string> = { open: '#b00', cleared: '#060', ignore: '#666', fixed: '#06c' };
@@ -49,6 +49,7 @@ export function QcCompare({ jobId, tracks, labels, start, stop, onOpen }: {
   const [picked, setPicked] = useState<Set<number>>(new Set());
 
   const thrVer = useThresholdVersion(); // ngưỡng chỉnh tay đổi thì dò lại
+  const rules = useRules();
   useSymbols(); // ký hiệu lỗi đổi thì vẽ lại
   const detected = useMemo(() => (imp ? detectAll(tracks, labels, start, stop) : new Map<string, string>()), [imp, tracks, labels, start, stop, thrVer]);
   const rows = useMemo<Row[]>(() => (imp ? imp.flags.map((f) => {
@@ -102,6 +103,11 @@ export function QcCompare({ jobId, tracks, labels, start, stop, onOpen }: {
         {imp && <button style={{ marginLeft: 8 }} onClick={() => { void askConfirm({ title: 'Bỏ file QC', message: 'Bỏ file QC đã nạp và mọi đánh dấu ignore / fixed của job này?', confirmLabel: 'Bỏ file', danger: true }).then((ok) => { if (ok) qcFlagStore.clearImport(jobId); }); }}>Bỏ file</button>}
       </p>
       {err && <p style={{ color: '#b00' }}>{err}</p>}
+      {imp && !rules.length && (
+        <p style={{ margin: '4px 0', color: '#b45309', fontWeight: 600 }}>
+          ⚠ Chưa có rule cảnh báo nào, nên tool không phát hiện lỗi nào và mọi flag sẽ hiện "đã hết". Hãy nạp setting.json ở tab Threshold trước khi đối chiếu.
+        </p>
+      )}
       {imp && (
         <>
           <p style={{ margin: '4px 0' }}>

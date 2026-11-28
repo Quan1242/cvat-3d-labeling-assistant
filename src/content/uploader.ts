@@ -11,6 +11,7 @@ export interface UploadReq {
   expected: CvatTrack[]; // baseline của đúng các track trong `changed`
   baselineIds: number[]; // mọi ID track lúc đọc
   stopFrame: number;
+  force?: boolean; // true: bỏ qua cảnh báo track đã đổi trên server (ghi đè bằng bản nháp; vẫn chặn nếu track định ghi không còn trên server)
 }
 
 export type Stage = 'read' | 'conflict' | 'rules' | 'dry-run' | 'write' | 'verify' | 'done';
@@ -67,46 +68,59 @@ export async function runUpload(deps: UploadDeps, req: UploadReq): Promise<Uploa
   try { server = await deps.read(); } catch (e) { return fail('read', `Không đọc được annotation: ${String(e)}`); }
   const sById = byId(server);
 
-  // 1. Không ID nào được biến mất so với lúc đọc (luật 1).
-  const vanished = req.baselineIds.filter((id) => !sById.has(id));
-  if (vanished.length) return fail('conflict', `Trên server đã mất ID: ${vanished.join(', ')}. Dừng — tải lại dữ liệu.`, vanished);
+  // 1. Không ID nào được biến mất so với lúc đọc (luật 1). Khi bật force: vẫn chặn nếu chính track định ghi đã bị xóa trên server.
+  if (req.force) {
+    const missingTargets = req.changed.filter((t) => typeof t.id === 'number' && !sById.has(t.id)).map((t) => t.id!);
+    if (missingTargets.length) return fail('conflict', `Track định ghi không còn trên server (đã bị xóa?): ${missingTargets.join(', ')}. Tải lại dữ liệu.`, missingTargets);
+  } else {
+    const vanished = req.baselineIds.filter((id) => !sById.has(id));
+    if (vanished.length) return fail('conflict', `Trên server đã mất ID: ${vanished.join(', ')}. Dừng — tải lại dữ liệu.`, vanished);
+  }
 
-  // 2. Các track định ghi phải còn đúng như lúc đọc (không ai sửa xen vào).
+  // 2. Các track định ghi phải còn đúng như lúc đọc (không ai sửa xen vào), trừ khi bật force (ghi đè).
   if (req.changed.length !== req.expected.length) return fail('rules', 'Dữ liệu gửi không khớp danh sách baseline.');
   const conflicts: number[] = [];
   req.expected.forEach((exp) => {
     const cur = sById.get(exp.id);
     if (!cur || !sameTrack(cur, exp)) conflicts.push(exp.id!);
   });
-  if (conflicts.length) {
+  if (conflicts.length && !req.force) {
     return fail('conflict', `Track đã bị đổi trên server kể từ lúc đọc: ${conflicts.join(', ')}. Tải lại dữ liệu rồi làm lại, hoặc bỏ nháp các track đó.`, conflicts);
   }
+  // Nếu force ghi đè track đã đổi trên server: bỏ id cũ của các shape để CVAT thay sạch shape mới không vướng shape id lỗi thời.
+  const conflictSet = new Set(conflicts);
+  const toSend = req.force && conflicts.length
+    ? req.changed.map((t) => (t.id !== undefined && conflictSet.has(t.id)
+      ? { ...t, shapes: t.shapes.map(({ id: _id, ...rest }) => rest) }
+      : t))
+    : req.changed;
 
   // 3. Luật bất biến trên đúng dữ liệu sắp gửi.
-  const ids = req.changed.map((t) => t.id);
+  const ids = toSend.map((t) => t.id);
   if (ids.some((id) => typeof id !== 'number')) return fail('rules', 'Có track cần cập nhật mà không có ID.');
   const created = req.created ?? [];
   if (created.some((t) => typeof t.id === 'number')) return fail('rules', 'Object mới không được mang sẵn ID.');
   if (new Set(ids).size !== ids.length) return fail('rules', 'Có ID track trùng nhau trong dữ liệu gửi.');
-  const v = checkOutsideKeyframes({ ...server, tracks: [...req.changed, ...created] }, req.stopFrame);
+  const v = checkOutsideKeyframes({ ...server, tracks: [...toSend, ...created] }, req.stopFrame);
   if (v.length) return fail('rules', `Còn frame outside thiếu keyframe: ${v.map((x) => x.message).join('; ')}`);
   // Roll / pitch được phép (box nghiêng theo mặt đường) nhưng không quá ±30° và phải là số hợp lệ.
-  const tilted = [...req.changed, ...created].filter((t) => t.shapes.some((s) => !s.outside && (tiltTooLarge(s.points) || s.points.some((n) => !Number.isFinite(n))))).map((t) => t.id);
+  const tilted = [...toSend, ...created].filter((t) => t.shapes.some((s) => !s.outside && (tiltTooLarge(s.points) || s.points.some((n) => !Number.isFinite(n))))).map((t) => t.id);
   if (tilted.length) return fail('rules', `roll/pitch (rx/ry) vượt ±30° hoặc không hợp lệ ở track: ${tilted.join(', ')}.`);
 
   const batches: CvatTrack[][] = [];
-  for (let i = 0; i < req.changed.length; i += UPLOAD_BATCH) batches.push(req.changed.slice(i, i + UPLOAD_BATCH));
+  for (let i = 0; i < toSend.length; i += UPLOAD_BATCH) batches.push(toSend.slice(i, i + UPLOAD_BATCH));
   const createBatches: CvatTrack[][] = [];
   for (let i = 0; i < created.length; i += UPLOAD_BATCH) createBatches.push(created.slice(i, i + UPLOAD_BATCH));
 
   if (!req.real) {
-    return { ok: true, stage: 'dry-run', sent: false, message: `Chạy thử: không xung đột, luật đạt. Sẽ cập nhật ${req.changed.length} track (${batches.length} lô, action=update) và tạo ${created.length} object mới (${createBatches.length} lô, action=create). Chưa gửi gì.`, conflicts: [], batches: batches.length + createBatches.length };
+    return { ok: true, stage: 'dry-run', sent: false, message: `Chạy thử: không xung đột, luật đạt. Sẽ cập nhật ${toSend.length} track (${batches.length} lô, action=update) và tạo ${created.length} object mới (${createBatches.length} lô, action=create). Chưa gửi gì.`, conflicts: [], batches: batches.length + createBatches.length };
   }
 
-  // 4. Nhật ký cục bộ (trạng thái trước / dữ liệu gửi) — trước khi ghi.
+  // 4. Nhật ký cục bộ (trạng thái trước / dữ liệu gửi) — trước khi ghi (khi force, lưu đúng bản server hiện tại để hoàn nguyên được).
+  const preTracks = req.force ? toSend.map((t) => sById.get(t.id)!) : req.expected;
   const entry: LogEntry = {
     time: (deps.now?.() ?? new Date()).toISOString(), jobId: deps.jobId, ids: ids as number[],
-    pre: req.expected, post: req.changed, verified: false, reverted: false,
+    pre: preTracks, post: toSend, verified: false, reverted: false,
   };
   const log = await deps.loadLog();
   await deps.saveLog([...log, entry].slice(-5));
@@ -130,10 +144,10 @@ export async function runUpload(deps: UploadDeps, req: UploadReq): Promise<Uploa
   const after = await deps.read();
   const aById = byId(after);
   const bad: number[] = [];
-  for (const t of req.changed) { const s = aById.get(t.id); if (!s || !covers(s, t)) bad.push(t.id!); }
+  for (const t of toSend) { const s = aById.get(t.id); if (!s || !covers(s, t)) bad.push(t.id!); }
   const changedSet = new Set(ids);
   const untouchedBad = after.tracks.filter((t) => !changedSet.has(t.id) && sById.get(t.id) && !sameTrack(t, sById.get(t.id)!)).map((t) => t.id!);
-  const lostIds = req.baselineIds.filter((id) => !aById.has(id));
+  const lostIds = (req.force ? (ids as number[]) : req.baselineIds).filter((id) => !aById.has(id));
   // Object mới: là các track xuất hiện thêm so với lần đọc đầu, theo thứ tự id tăng dần; phải đúng số lượng và đúng nội dung.
   const fresh = after.tracks.filter((t) => typeof t.id === 'number' && !sById.has(t.id)).sort((a, b) => a.id! - b.id!);
   const createdBad = fresh.length !== created.length || created.some((c, i) => !fresh[i] || !covers(fresh[i]!, c));

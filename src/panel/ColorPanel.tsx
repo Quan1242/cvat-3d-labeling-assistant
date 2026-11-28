@@ -65,6 +65,7 @@ function sampleCloud(): Local {
 const EGO_PLANE: EgoPlane = [0, 0, 1, -1.5];
 const PW_PLANE: EgoPlane = [0.03, 0, 1, -0.1];
 const SAMPLE_GROUND = -0.8;
+const SAMPLE_NEARBY = [{ num: 3, dist: 5, bottomZ: -1.15, w: -1.15 }];
 const PREVIEW_HALF = 4; // nửa bề rộng khung nhìn (m): nhỏ hơn Batch Review để cảnh mẫu to, dễ phân biệt
 const VIEWS: { v: View; name: string }[] = [{ v: 'top', name: 'Trên' }, { v: 'side', name: 'Bên' }, { v: 'front', name: 'Trước' }];
 const SZ = 190;
@@ -78,7 +79,7 @@ function PreviewCanvas({ view, colors, loc }: { view: View; colors: ColorSetting
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const half = PREVIEW_HALF;
     const scene = { zClip: half, slab: half * 0.5, colorHalf: half, point: { color: colors.point || null, alpha: 1, scale: 1 } };
-    withColors(colors, () => drawView(ctx, SZ, view, loc, SAMPLE_BOX, half, 'key', false, false, null, SAMPLE_GROUND, null, scene, [], null, [], null, NO_PAN, EGO_PLANE, null, PW_PLANE));
+    withColors(colors, () => drawView(ctx, SZ, view, loc, SAMPLE_BOX, half, 'key', false, false, null, SAMPLE_GROUND, null, scene, [], null, [], null, NO_PAN, EGO_PLANE, null, PW_PLANE, SAMPLE_NEARBY));
   }, [view, colors, loc, dpr]);
   return <canvas ref={ref} width={Math.round(SZ * dpr)} height={Math.round(SZ * dpr)} style={{ width: SZ, height: SZ, display: 'block' }} />;
 }
@@ -114,6 +115,7 @@ export function ColorPanel() {
         {row('groundLocal', 'local', 'Mặt đường đo riêng quanh object')}
         {row('groundEgo', 'ego', 'Mặt phẳng ego z = 0')}
         {row('groundPw', 'patchwork++', 'Mặt đường fit từ điểm Patchwork++')}
+        {row('groundNearby', 'box quanh', 'Cao độ đáy (z − sz/2) của các box xung quanh')}
         {head('Viền frame / box theo trạng thái')}
         {row('frameKey', 'keyframe')}
         {row('frameInterp', 'nội suy')}

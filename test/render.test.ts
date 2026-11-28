@@ -31,6 +31,13 @@ describe('zoom không làm tập điểm đổi ngoài ý muốn', () => {
     // view Trên: điểm cao hơn zClip (w = 6) không bao giờ xuất hiện
     for (const half of [2.5, 4, 9]) expect(pointVisible('top', 1, 1, 6, half, scene)).toBe(false);
   });
+  it('bỏ điểm cao hơn wMax trên cả 3 view (ví dụ lọc điểm z > 3 m)', () => {
+    const clipped: Scene = { ...scene, wMax: 2.0 }; // box ở z = 1 → z > 3 tương ứng w > 2
+    for (const view of ['top', 'side', 'front'] as const) {
+      expect(pointVisible(view, 0, 0, 2.0, 5, clipped)).toBe(true);
+      expect(pointVisible(view, 0, 0, 2.01, 5, clipped)).toBe(false);
+    }
+  });
 });
 
 describe('dời khung nhìn (giữ chuột phải kéo)', () => {

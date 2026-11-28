@@ -6,21 +6,21 @@ const flat = (l: ReturnType<typeof parseLayout>) => l.flatMap((r) => r.ids).sort
 describe('bố cục nhóm điều khiển', () => {
   it('parseLayout: hỏng thì về mặc định, mỗi nhóm đúng một lần, nhóm thiếu thêm ở hàng cuối', () => {
     expect(parseLayout(null)).toBe(DEFAULT_LAYOUT);
-    const l = parseLayout([{ ids: ['3', '3', 'x', '4'], w: [2, 9, 9, -1], h: 5 }, { ids: [] }, 'rác']);
-    expect(l[0]).toEqual({ ids: ['3', '4'], w: [2, 0.1], h: 40 });
-    expect(l[1]!.ids).toEqual(['5', '1', '6', '2']);
+    const l = parseLayout([{ ids: ['3', '3', 'x', '4', '6'], w: [2, 9, 9, 9, -1], h: 5 }, { ids: [] }, 'rác']);
+    expect(l[0]).toEqual({ ids: ['3', '6'], w: [2, 0.1], h: 40 });
+    expect(l[1]!.ids).toEqual(['5']);
     expect(flat(l)).toEqual([...GROUP_IDS].sort());
   });
 
   it('moveGroup: trái / phải chèn cùng hàng, trên / dưới thành hàng mới, hàng rỗng bị bỏ', () => {
-    const a = moveGroup(DEFAULT_LAYOUT, '2', '3', 'l');
-    expect(a[0]!.ids).toEqual(['2', '3', '4']);
-    expect(a[2]!.ids).toEqual(['6']);
-    const b = moveGroup(a, '6', '5', 'b');
-    expect(b.map((r) => r.ids)).toEqual([['2', '3', '4'], ['5', '1'], ['6']]);
-    const c = moveGroup(b, '6', '1', 't');
-    expect(c.map((r) => r.ids)).toEqual([['2', '3', '4'], ['6'], ['5', '1']]);
-    expect(moveGroup(c, '1', '1', 'l')).toBe(c);
+    const a = moveGroup(DEFAULT_LAYOUT, '5', '6', 'l');
+    expect(a[0]!.ids).toEqual(['5', '6']);
+    expect(a[1]!.ids).toEqual(['3']);
+    const b = moveGroup(a, '6', '3', 'b');
+    expect(b.map((r) => r.ids)).toEqual([['5'], ['3'], ['6']]);
+    const c = moveGroup(b, '6', '3', 't');
+    expect(c.map((r) => r.ids)).toEqual([['5'], ['6'], ['3']]);
+    expect(moveGroup(c, '3', '3', 'l')).toBe(c);
     expect(flat(c)).toEqual([...GROUP_IDS].sort());
   });
 

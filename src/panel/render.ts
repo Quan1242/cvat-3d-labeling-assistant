@@ -108,7 +108,7 @@ export function clampPan(p: Pan, lim: number): Pan {
 }
 
 /** Thông số cảnh KHÔNG phụ thuộc mức zoom (để phóng to / thu nhỏ chỉ đổi khung nhìn, không đổi tập điểm được vẽ). */
-export interface Scene { zClip: number; slab: number; colorHalf: number; slabFront?: number; point?: PointStyle }
+export interface Scene { zClip: number; slab: number; colorHalf: number; slabFront?: number; wMax?: number; point?: PointStyle }
 /** Kiểu vẽ điểm (nhóm Hiển thị): màu cố định (null = tô theo độ cao), độ đậm 0–1, hệ số cỡ điểm. Điểm lọt ngoài box vẫn tô hồng. */
 export interface PointStyle { color: string | null; alpha: number; scale: number }
 /** '#rrggbb' → [r, g, b] trong 0–1 (sai định dạng: null). */
@@ -124,13 +124,14 @@ export function hexRgb(hex: string): [number, number, number] | null {
  */
 export function pointVisible(view: View, u: number, v: number, w: number, half: number, scene: Scene, pan: Pan = NO_PAN): boolean {
   // Dời khung nhìn chỉ dời hai trục lên màn hình; lát cắt theo trục còn lại vẫn tính quanh box.
+  if (scene.wMax !== undefined && w > scene.wMax) return false;
   const pu = u - pan.u, pv = v - pan.v, pw = w - pan.w;
   if (view === 'top') return Math.abs(pu) <= half && Math.abs(pv) <= half && Math.abs(w) <= scene.zClip;
   if (view === 'side') return Math.abs(pu) <= half && Math.abs(pw) <= half && Math.abs(v) <= scene.slab;
   return Math.abs(pv) <= half && Math.abs(pw) <= half && Math.abs(u) <= (scene.slabFront ?? scene.slab);
 }
 
-/** Vẽ khung 12 cạnh của một box (đã xoay dyaw quanh tâm). */
+/** Vẽ khung 12 cạnh của một box phụ (box xung quanh 5 m / chồng lấn / gương ref), kèm mũi tên hướng và nhãn #ID + z. */
 function wire(ctx: CanvasRenderingContext2D, view: View, b: LocalBox, k: number, c: number, color: string, width: number, dash: number[]) {
   const cs = Math.cos(b.dyaw), sn = Math.sin(b.dyaw);
   const p = (a: number, bb: number, w: number) => project(view, b.cu + a * cs - bb * sn, b.cv + a * sn + bb * cs, b.cw + w, k, c);
@@ -145,16 +146,44 @@ function wire(ctx: CanvasRenderingContext2D, view: View, b: LocalBox, k: number,
     ctx.moveTo(x1, y1); ctx.lineTo(x2, y2);
   }
   ctx.stroke();
+  // Mũi tên hướng + tay nắm xoay cho các box xung quanh (trừ box ảo ref mode)
+  if (b.color !== REF_COLOR) {
+    ctx.setLineDash([]);
+    ctx.fillStyle = color;
+    const [cx, cy] = p(0, 0, 0);
+    if (view === 'front') {
+      ctx.beginPath(); ctx.arc(cx, cy, 3, 0, Math.PI * 2); ctx.fill();
+    } else {
+      const [tx, ty] = p(hu + handleOffset(k), 0, 0);
+      ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(tx, ty); ctx.stroke();
+      ctx.beginPath(); ctx.arc(tx, ty, 3, 0, Math.PI * 2);
+      if (view === 'top') { ctx.fillStyle = '#fff'; ctx.fill(); ctx.stroke(); } else ctx.fill();
+    }
+  }
   ctx.restore();
+  if (b.label) {
+    const [bx, by] = view === 'top' ? p(-hu, hv, 0) : p(0, 0, -hw);
+    surfaceTag(ctx, b.label, bx, by + 2, 'below', color);
+  }
+}
+
+export interface NearbyBoxLine {
+  num: number;
+  dist: number;
+  bottomZ: number;
+  w: number;
 }
 
 export function drawView(
   ctx: CanvasRenderingContext2D, size: number, view: View, loc: Local | null,
   box: LocalBox | null, half: number, status: Status, active = false, misfit = false, ghost: LocalBox | null = null, ground: number | null = null, mark: { u: number; v: number; w: number } | null = null,
-  scene: Scene = { zClip: half, slab: half * 0.5, colorHalf: half }, overlays: LocalBox[] = [], tiltBase: Pick<Cuboid, 'rx' | 'ry' | 'yaw'> | null = null,
+  scene: Scene = { zClip: half, slab: half * 0.5, colorHalf: half }, overlays: LocalBox[] = [], tiltBase: Pick<Cuboid, 'rx' | 'ry' | 'yaw'> & { z?: number } | null = null,
   groundMarks: { u: number; v: number; w: number; used: boolean }[] = [], contactW: number | null = null, pan: Pan = NO_PAN, egoPlane: EgoPlane | null = null,
   reflect: { pts: Local | null; plane: number } | null = null, // ref mode: điểm lật từ box ảo về box chính + độ cao w của mặt phản chiếu
   pwPlane: EgoPlane | null = null, // mặt đường Patchwork++ gợi ý (tím), cùng dạng với egoPlane
+  nearbyBoxes: readonly NearbyBoxLine[] = [], // các box xung quanh (vẽ vạch cao độ đáy z − sz/2, nằm dưới lớp ưu tiên của mặt đường)
+  nearbyGroundW: number | null = null, // mặt đường tổng hợp từ các box xung quanh (khi chọn nguồn 'box quanh' hoặc bật 'hiện cả')
+  tiltOn = true, // bật nghiêng (pitch/roll): hiện tay nắm xoay ở view Bên và Trước
 ) {
   const colors = getColors();
   ctx.fillStyle = colors.viewBg;
@@ -167,7 +196,7 @@ export function drawView(
   const [ox, oy] = panOffset(view, pan, k);
   // GPU (WebGL) nếu có: chiếu, cắt lát, tô màu và tô hồng điểm lọt ngoài box đều làm trong shader; không thì vẽ bằng canvas 2D như cũ.
   const gpuDone = !!loc && drawPointsGpu(ctx, loc, {
-    view: view === 'top' ? 0 : view === 'side' ? 1 : 2, size, half, zClip: scene.zClip, slab: scene.slab, slabFront: scene.slabFront ?? scene.slab,
+    view: view === 'top' ? 0 : view === 'side' ? 1 : 2, size, half, zClip: scene.zClip, slab: scene.slab, slabFront: scene.slabFront ?? scene.slab, wMax: scene.wMax,
     colorHalf: scene.colorHalf, dot, pan: [pan.u, pan.v, pan.w], color: solid ? hexRgb(solid) : null, alpha, misfit: misfit && box && box.dyaw === 0 ? { cu: box.cu, cv: box.cv, cw: box.cw, sx: box.sx, sy: box.sy, sz: box.sz } : null,
   });
   ctx.globalAlpha = alpha;
@@ -230,45 +259,6 @@ export function drawView(
       ctx.stroke();
       ctx.restore();
     }
-    if (egoPlane && view !== 'top') {
-      // mặt đường của ego (mặt phẳng Oxy, z = 0) kéo dài hết ô: vàng chấm; box ở trên / dưới vạch này bao nhiêu thì cao / thấp hơn mặt đường ego bấy nhiêu
-      const x0 = -ox, x1 = size - ox;
-      const yAt = (x: number) => c - egoPlaneW(egoPlane, view, (x - c) / k) * k;
-      ctx.save();
-      ctx.strokeStyle = colors.groundEgo;
-      ctx.fillStyle = colors.groundEgo;
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([2, 4]);
-      ctx.beginPath(); ctx.moveTo(x0, yAt(x0)); ctx.lineTo(x1, yAt(x1)); ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.restore();
-      surfaceTag(ctx, 'ego', x0 + 4, yAt(x0) - 2, 'above', colors.groundEgo);
-    }
-    if (pwPlane && view !== 'top') {
-      // mặt đường do Patchwork++ gợi ý (fit từ các điểm mặt đất quanh box, gộp cả frame lân cận): tím nét đứt dài, nghiêng theo mặt phẳng fit
-      const x0 = -ox, x1 = size - ox;
-      const yAt = (x: number) => c - egoPlaneW(pwPlane, view, (x - c) / k) * k;
-      ctx.save();
-      ctx.strokeStyle = colors.groundPw;
-      ctx.fillStyle = colors.groundPw;
-      ctx.lineWidth = 1.8;
-      ctx.setLineDash([9, 4]);
-      ctx.beginPath(); ctx.moveTo(x0, yAt(x0)); ctx.lineTo(x1, yAt(x1)); ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.restore();
-      surfaceTag(ctx, 'patchwork++', x0 + 4, yAt(x0) + 2, 'below', colors.groundPw);
-    }
-    if (ground !== null && view !== 'top') {
-      // mặt đường ước lượng (xanh lá nét đứt) để so với đáy box
-      const gy = c - ground * k;
-      ctx.save();
-      ctx.strokeStyle = colors.groundLocal;
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([5, 4]);
-      ctx.beginPath(); ctx.moveTo(-ox, gy); ctx.lineTo(size - ox, gy); ctx.stroke();
-      ctx.restore();
-      surfaceTag(ctx, 'local', size - ox - 4, gy - 2, 'above', colors.groundLocal, true);
-    }
     if (reflect && view !== 'top') {
       // mặt phản chiếu (ref mode): tím nét gạch dài
       const ry = c - reflect.plane * k;
@@ -279,23 +269,7 @@ export function drawView(
       ctx.beginPath(); ctx.moveTo(-ox, ry); ctx.lineTo(size - ox, ry); ctx.stroke();
       ctx.restore();
     }
-    if (view !== 'top' && (groundMarks.length || contactW !== null)) {
-      // mặt đường đo được ở từng cung quanh box (vạch xanh lá đậm: cung đã dùng, xám: tầng bị loại như vỉa hè) và lớp tiếp xúc dưới gầm (xanh lơ)
-      ctx.save();
-      ctx.lineWidth = 3;
-      for (const m of groundMarks) {
-        const [x, y] = project(view, m.u, m.v, m.w, k, c);
-        ctx.strokeStyle = m.used ? colors.groundLocal : '#9aa4b2';
-        ctx.beginPath(); ctx.moveTo(x - 6, y); ctx.lineTo(x + 6, y); ctx.stroke();
-      }
-      if (contactW !== null) {
-        const [x, y] = project(view, 0, 0, contactW, k, c);
-        ctx.strokeStyle = '#00e5ff';
-        ctx.beginPath(); ctx.moveTo(x - 9, y); ctx.lineTo(x + 9, y); ctx.stroke();
-      }
-      ctx.restore();
-    }
-    for (const o of overlays) wire(ctx, view, o, k, c, o.color ?? '#ff8c00', 2, [4, 3]); // box của object khác đang chồng lấn
+    for (const o of overlays) wire(ctx, view, o, k, c, o.color ?? '#ff8c00', 2, [4, 3]); // box xung quanh 5 m & box chồng lấn
     if (!box) return;
 
     // 8 đỉnh của box (đã xoay dyaw quanh tâm) rồi nối 12 cạnh.
@@ -342,17 +316,25 @@ export function drawView(
       ctx.restore();
     }
 
-    // Mũi tên đỏ chỉ hướng box (+u); trên view Trên, đầu mũi tên là tay nắm xoay.
+    // Mũi tên đỏ chỉ hướng box (+u) + tay nắm xoay: view Trên xoay yaw, view Bên xoay pitch, view Trước xoay roll (khi bật nghiêng).
     ctx.strokeStyle = ctx.fillStyle = '#ff2d2d';
     ctx.lineWidth = 2;
     const [cx, cy] = pt(0, 0, 0);
     if (view === 'front') {
       ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI * 2); ctx.fill();
+      if (tiltOn) {
+        const [bx, by] = pt(0, 0, hw);
+        const [tx, ty] = pt(0, 0, hw + handleOffset(k));
+        ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(tx, ty); ctx.stroke();
+        ctx.beginPath(); ctx.arc(tx, ty, active ? 6 : 3, 0, Math.PI * 2);
+        ctx.fillStyle = '#fff'; ctx.fill(); ctx.stroke();
+      }
     } else {
       const [tx, ty] = pt(hu + handleOffset(k), 0, 0);
+      const canRot = view === 'top' || tiltOn;
       ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(tx, ty); ctx.stroke();
-      ctx.beginPath(); ctx.arc(tx, ty, view === 'top' && active ? 6 : 3, 0, Math.PI * 2);
-      if (view === 'top') { ctx.fillStyle = '#fff'; ctx.fill(); ctx.stroke(); } else ctx.fill();
+      ctx.beginPath(); ctx.arc(tx, ty, canRot && active ? 6 : 3, 0, Math.PI * 2);
+      if (canRot) { ctx.fillStyle = '#fff'; ctx.fill(); ctx.stroke(); } else ctx.fill();
     }
   }
 }

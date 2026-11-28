@@ -4,7 +4,7 @@ import type { ObjectRow } from '../shared/table';
 import type { CvatLabel, CvatTrack } from '../shared/types';
 import { sortedShapes, stateAt } from '../shared/interp';
 import { getAttr, parseLabelSpecs } from '../shared/attributes';
-import { DEFAULT_GROUND } from '../shared/ground';
+import { DEFAULT_GROUND, NEARBY_MAX_DIST, type NearbyZIssue } from '../shared/ground';
 import { ISSUE_NAMES } from '../shared/qcrules';
 import { sym, useSymbols } from './symbolStore';
 import { fmtIou, type OverlapPair } from '../shared/overlap';
@@ -12,13 +12,14 @@ import { PENDING_STYLE } from './ui';
 import { seenStore, useSeen } from './seenStore';
 import { scrollToTopOfPanel } from './scrollTo';
 import { onAction, useKeyHint } from './actions';
-import { clientIdOf, useCvatIdVersion } from './cvatIds';
+import { clientIdOf, numOfClientId, useCvatIdVersion } from './cvatIds';
 import { findLateStart } from '../shared/splitId';
+import type { AlignZMode } from '../shared/keyframes';
 
 /** ID đã xem trong Batch Review: gạch chân. */
 const SEEN_STYLE = { textDecoration: 'underline', textDecorationThickness: 2, textUnderlineOffset: 2 } as const;
 
-type SortKey = 'num' | 'assigned' | 'outside' | 'missing' | 'jumps' | 'issues' | 'drift' | 'overlap' | 'dist';
+type SortKey = 'num' | 'assigned' | 'outside' | 'missing' | 'jumps' | 'issues' | 'drift' | 'overlap' | 'znear' | 'dist';
 /** Dòng đang chọn và dòng so le (giao diện tối / xám đảo màu cả trang nên màu sáng vẫn dùng được). */
 const SEL_BG = '#bcd7ff';
 /** Ô có flag (thiếu keyframe outside, đi xa bất thường, lỗi luật, trôi box, chồng lấn, gợi ý attribute): nền cam nhạt, đè lên màu dòng (kể cả dòng đang chọn). */
@@ -39,7 +40,7 @@ const issueTip = (by: Record<string, number>) => {
 /** Cờ cảnh báo của một object (tính khi mở menu chuột phải): frame đi xa (lỗi D), frame ít điểm, và cờ sớm nhất (kind: motion / sparse / drift / overlap hoặc mã lỗi luật). */
 export interface ObjFlags { far: number[]; motion: number[]; sparse: number[]; first: { frame: number; kind: string } | null; pending: boolean }
 
-export function ObjectTable({ jobId, onRelocate, locked, onLock, onUnlock, flagsOf, onOutside, onAcceptHints, onIgnoreMotion, onOpenAt, rows, hints, overlapFrames, overlapPairs, onOpen, onSelect, selectedNum, onDelete, incomplete, tracks, labels: jobLabels, start, stop, cvatFrame }: {
+export function ObjectTable({ jobId, onRelocate, locked, onLock, onUnlock, flagsOf, onOutside, onAcceptHints, onIgnoreMotion, onOpenAt, onRotate180, onAlignZ, rows, hints, overlapFrames, overlapPairs, nearbyZMap, onOpen, onSelect, selectedNum, onDelete, incomplete, tracks, labels: jobLabels, start, stop, cvatFrame }: {
   jobId: number;
   locked: readonly number[] | null; onLock: () => void; onUnlock: () => void; // khóa danh sách ID gốc (không xóa được)
   onRelocate: (num: number) => void; // chuyển object xuất hiện muộn sang ID mới
@@ -48,9 +49,11 @@ export function ObjectTable({ jobId, onRelocate, locked, onLock, onUnlock, flags
   onAcceptHints: (num: number) => void; // chấp nhận mọi gợi ý attribute của object
   onIgnoreMotion: (num: number) => void; // bỏ qua lỗi đi xa bất thường (Y) ở mọi frame của object
   onOpenAt: (num: number, frame: number) => void; // mở Batch Review của object ở frame cho trước
+  onRotate180?: (num: number, frameSpec: string) => void; // xoay 180 độ theo ID và chuỗi frame
+  onAlignZ?: (baseNum: number, targetSpec: string, frameSpec: string, mode?: AlignZMode) => void; // căn z đáy của nhiều box theo 1 box gốc (dời box hoặc tăng chiều cao)
   labels: CvatLabel[];
   selectedNum: number | null; onSelect: (num: number) => void; // bấm 1 lần: chọn dòng (chọn object); bấm đúp: mở Batch Review (onOpen)
-  onDelete: (r: ObjectRow) => void; rows: ObjectRow[]; hints: Map<number, number>; overlapFrames: Map<number, number>; overlapPairs: OverlapPair[]; onOpen: (num: number, first: number | null) => void;
+  onDelete: (r: ObjectRow) => void; rows: ObjectRow[]; hints: Map<number, number>; overlapFrames: Map<number, number>; overlapPairs: OverlapPair[]; nearbyZMap?: Map<number, NearbyZIssue[]>; onOpen: (num: number, first: number | null) => void;
   incomplete: ReadonlySet<number>; // object còn frame chưa tải / chưa tính ít điểm: ô "luật QC" (có phần ít điểm P) chưa đáng tin
   tracks: CvatTrack[]; start: number; stop: number;
   cvatFrame: number | null; // frame đang mở trên CVAT (nếu biết): mặc định đo khoảng cách tại frame này
@@ -75,10 +78,46 @@ export function ObjectTable({ jobId, onRelocate, locked, onLock, onUnlock, flags
   const [onlyHints, setOnlyHints] = useState(false);
   const [onlyMade, setOnlyMade] = useState(false);
   const [onlyOverlap, setOnlyOverlap] = useState(false);
+  const [onlyZNear, setOnlyZNear] = useState(false);
   // Khoảng cách tới ego: tại một frame (mặc định frame đang mở trên CVAT) hoặc gần nhất trên cả track. Bấm tiêu đề cột lần nữa để đảo chiều.
   const [distMode, setDistMode] = useState<'frame' | 'min'>('frame');
   const [distFrame, setDistFrame] = useState(cvatFrame ?? start);
   const [distAsc, setDistAsc] = useState(true);
+  const [rotId, setRotId] = useState('150');
+  const [rotFrames, setRotFrames] = useState('all');
+  const [baseZNum, setBaseZNum] = useState<number>(() => selectedNum ?? 1);
+  const [pickedZ, setPickedZ] = useState<Set<number>>(() => new Set());
+  const [alignZFrames, setAlignZFrames] = useState('all');
+  const togglePickZ = (n: number) => setPickedZ((prev) => {
+    const next = new Set(prev);
+    if (next.has(n)) next.delete(n); else if (n !== baseZNum) next.add(n);
+    return next;
+  });
+  const chooseBaseZ = (n: number) => {
+    setBaseZNum(n);
+    setPickedZ((prev) => {
+      if (!prev.has(n)) return prev;
+      const next = new Set(prev);
+      next.delete(n);
+      return next;
+    });
+  };
+  /** Tự động tích chọn tất cả các box xuất hiện trong bán kính 5 m quanh box gốc `baseZNum`. */
+  const pickNearby5mOfBase = (bNum = baseZNum) => {
+    const baseTrack = tracks[bNum - 1];
+    if (!baseTrack) return;
+    const next = new Set<number>();
+    for (let f = start; f <= stop; f++) {
+      const bc = stateAt(baseTrack, f).cuboid;
+      if (!bc) continue;
+      for (let i = 0; i < tracks.length; i++) {
+        if (i + 1 === bNum) continue;
+        const tc = stateAt(tracks[i]!, f).cuboid;
+        if (tc && Math.hypot(tc.x - bc.x, tc.y - bc.y) <= NEARBY_MAX_DIST) next.add(i + 1);
+      }
+    }
+    setPickedZ(next);
+  };
   useEffect(() => { if (cvatFrame !== null) setDistFrame(cvatFrame); }, [cvatFrame]);
   const dist = useMemo(() => {
     const out = new Map<number, Dist>();
@@ -129,15 +168,16 @@ export function ObjectTable({ jobId, onRelocate, locked, onLock, onUnlock, flags
     return m;
   }, [tracks, start, stop]);
   const ov = (r: ObjectRow) => overlapFrames.get(r.num) ?? 0;
+  const zn = (r: ObjectRow) => nearbyZMap?.get(r.num)?.length ?? 0;
   const h = (r: ObjectRow) => hints.get(r.num) ?? 0;
   const labels = useMemo(() => [...new Set(rows.map((r) => r.label))], [rows]);
   const shown = useMemo(() => {
-    const r = rows.filter((x) => (!label || x.label === label) && (!onlyMissing || x.missing > 0) && (!onlyJumps || x.jumps > 0) && (!onlyMade || x.made !== null) && (!onlyHints || h(x) > 0) && (!onlyOverlap || ov(x) > 0));
-    return r.sort((a, b) => (sort === 'num' ? a.num - b.num : sort === 'dist' ? byDist(a, b) : sort === 'overlap' ? ov(b) - ov(a) : b[sort] - a[sort]));
-  }, [rows, hints, overlapFrames, label, sort, onlyMissing, onlyJumps, onlyHints, onlyOverlap, onlyMade, dist, distAsc]);
-  // Flag: object có ít nhất một ô được tô (cột thiếu KF outside, đi xa, luật QC, trôi box, chồng lấn, và gợi ý attribute `!`).
-  const flagged = (r: ObjectRow) => r.missing > 0 || r.jumps > 0 || r.issues > 0 || r.drift > 0 || ov(r) > 0 || h(r) > 0;
-  const flagCount = useMemo(() => shown.filter(flagged).length, [shown, overlapFrames, hints]);
+    const r = rows.filter((x) => (!label || x.label === label) && (!onlyMissing || x.missing > 0) && (!onlyJumps || x.jumps > 0) && (!onlyMade || x.made !== null) && (!onlyHints || h(x) > 0) && (!onlyOverlap || ov(x) > 0) && (!onlyZNear || zn(x) > 0));
+    return r.sort((a, b) => (sort === 'num' ? a.num - b.num : sort === 'dist' ? byDist(a, b) : sort === 'overlap' ? ov(b) - ov(a) : sort === 'znear' ? zn(b) - zn(a) : b[sort] - a[sort]));
+  }, [rows, hints, overlapFrames, nearbyZMap, label, sort, onlyMissing, onlyJumps, onlyHints, onlyOverlap, onlyZNear, onlyMade, dist, distAsc]);
+  // Flag: object có ít nhất một ô được tô (cột thiếu KF outside, đi xa, luật QC, trôi box, chồng lấn, lệch z 5m, và gợi ý attribute `!`).
+  const flagged = (r: ObjectRow) => r.missing > 0 || r.jumps > 0 || r.issues > 0 || r.drift > 0 || ov(r) > 0 || zn(r) > 0 || h(r) > 0;
+  const flagCount = useMemo(() => shown.filter(flagged).length, [shown, overlapFrames, nearbyZMap, hints]);
   const [flagNote, setFlagNote] = useState('');
   const pendingScroll = useRef(false);
   /** Nhảy tới object có flag kế tiếp (theo thứ tự đang hiển thị, sau dòng đang chọn; hết thì quay vòng): chọn dòng đó và cuộn tới. */
@@ -188,56 +228,181 @@ export function ObjectTable({ jobId, onRelocate, locked, onLock, onUnlock, flags
   );
   const far = DEFAULT_GROUND.maxRange;
   const pendingTip = 'Chưa đủ dữ liệu: object còn frame đang tải ngầm / chưa tính ít điểm (P), con số có thể còn tăng; viền vàng tự mất khi tính xong.';
+  const pillLabel = (active: boolean, tone: 'blue' | 'amber' = 'amber'): React.CSSProperties => ({
+    display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 8px', borderRadius: 12, cursor: 'pointer', fontSize: 12,
+    fontWeight: active ? 700 : 500,
+    background: active ? (tone === 'blue' ? '#dbeafe' : '#fef3c7') : '#ffffff',
+    color: active ? (tone === 'blue' ? '#1e40af' : '#92400e') : '#334155',
+    border: `1px solid ${active ? (tone === 'blue' ? '#60a5fa' : '#f59e0b') : '#cbd5e1'}`,
+  });
   return (
     <div ref={wrapRef} style={{ position: 'relative' }}>
-      <div style={{ marginBottom: 6 }}>
-        Nhãn: <select value={label} onChange={(e) => setLabel(e.target.value)}>
-          <option value="">tất cả</option>
-          {labels.map((l) => <option key={l}>{l}</option>)}
-        </select>{' '}
-        <label><input type="checkbox" checked={onlyMissing} onChange={(e) => setOnlyMissing(e.target.checked)} /> chỉ ID thiếu keyframe outside</label>{' '}
-        <label title="Object có frame bị cảnh báo vật đi xa bất thường so với các frame trước"><input type="checkbox" checked={onlyJumps} onChange={(e) => setOnlyJumps(e.target.checked)} /> chỉ ID có cảnh báo đi xa</label>{' '}
-        <label title="Object do chính tool tạo (xanh lá: trong nháp, xanh dương: đã upload); chỉ loại này xóa được"><input type="checkbox" checked={onlyMade} onChange={(e) => setOnlyMade(e.target.checked)} /> chỉ object do tool tạo</label>{' '}
-        <label title="Object có thuộc tính (attribute) khác với gợi ý theo kích thước box"><input type="checkbox" checked={onlyHints} onChange={(e) => setOnlyHints(e.target.checked)} /> chỉ ID có gợi ý thuộc tính</label>{' '}
-        <label title="Object chồng lên object khác (xét chéo giữa các ID) ở ít nhất một frame"><input type="checkbox" checked={onlyOverlap} onChange={(e) => setOnlyOverlap(e.target.checked)} /> chỉ ID có chồng lấn</label>{' '}
-        — {shown.length}/{rows.length} object{' '}
-        <button onClick={nextFlag} disabled={flagCount === 0} title={hint('table.nextFlag', 'Nhảy tới object có flag tiếp theo (ô cảnh báo tô cam): chọn dòng đó và cuộn tới; hết danh sách thì quay vòng')}>⚑ Flag tiếp{flagCount ? ` (${flagCount} object)` : ''}</button>
-        {flagNote && <span style={{ color: '#7a4b00', marginLeft: 6 }}>{flagNote}</span>}
-        <span style={{ color: '#777', fontSize: 11, marginLeft: 8 }}>bấm 1 lần để chọn dòng, bấm đúp để mở Batch Review</span>
-        <span style={{ marginLeft: 10 }}>
+      {/* KHUNG 1: THANH CÔNG CỤ THAO TÁC NHANH (CĂN =Z NHIỀU BOX & XOAY 180°) — Tách riêng, nổi bật ở trên cùng để nhìn thấy ngay */}
+      {(onAlignZ || onRotate180) && (
+        <div style={{ marginBottom: 8, padding: '8px 10px', background: '#eff6ff', border: '1px solid #93c5fd', borderRadius: 6, display: 'flex', flexWrap: 'wrap', gap: '8px 18px', alignItems: 'center' }}>
+          {onAlignZ && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, flex: 1 }}>
+              <b style={{ color: '#1e3a8a', fontSize: 13 }}>📐 Căn =z nhiều box:</b>
+              <span style={{ background: '#1d4ed8', color: '#fff', padding: '2px 8px', borderRadius: 4, fontWeight: 700, fontSize: 12 }} title="Chấm chọn ở cột '◉ Gốc' đầu bảng để đổi box gốc">
+                ◉ Gốc: #{clientIdOf(tracks, baseZNum)}
+              </span>
+              <button
+                onClick={() => pickNearby5mOfBase(baseZNum)}
+                style={{ fontWeight: 600, padding: '2px 8px' }}
+                title={`Tự động tích chọn (☑) tất cả các box nằm trong bán kính 5 m quanh box gốc #${clientIdOf(tracks, baseZNum)}`}
+              >☑ Tích quanh 5m</button>
+              <button
+                onClick={() => {
+                  const next = new Set<number>();
+                  for (const r of shown) if (r.num !== baseZNum && (nearbyZMap?.get(r.num)?.length ?? 0) > 0) next.add(r.num);
+                  setPickedZ(next);
+                }}
+                style={{ fontWeight: 600, padding: '2px 8px' }}
+                title="Tự động tích chọn (☑) các box đang có cảnh báo lệch z 5m trong danh sách hiển thị"
+              >☑ Tích lệch z</button>
+              <button
+                disabled={pickedZ.size === 0}
+                onClick={() => setPickedZ(new Set())}
+                style={{ padding: '2px 8px' }}
+                title="Bỏ tích tất cả các box đích"
+              >☐ Bỏ tích ({pickedZ.size})</button>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span>Frame:</span>
+                <input
+                  value={alignZFrames} onChange={(e) => setAlignZFrames(e.target.value)} placeholder="all / 10-30" style={{ width: 72, padding: '2px 4px' }}
+                  title="Nhập 'all' (hoặc để trống) để căn trên toàn bộ track, hoặc nhập 1 frame ('15'), khoảng frame ('10-30'), nhiều frame ('5,12')"
+                />
+              </span>
+              <button
+                disabled={pickedZ.size === 0}
+                onClick={() => {
+                  const targetSpec = [...pickedZ].map((n) => clientIdOf(tracks, n)).join(',');
+                  onAlignZ(baseZNum, targetSpec, alignZFrames, 'move');
+                }}
+                style={{ fontWeight: 700, padding: '3px 12px', background: pickedZ.size ? '#16a34a' : undefined, color: pickedZ.size ? '#fff' : undefined, borderRadius: 4, border: pickedZ.size ? '1px solid #15803d' : undefined }}
+                title={`Dời cả box (giữ nguyên chiều cao sz) để đáy (z − sz/2) của ${pickedZ.size} box đã tích bằng đúng đáy của box gốc #${clientIdOf(tracks, baseZNum)} (hoàn tác được bằng Ctrl+Z)`}
+              >✔ Căn =z ({pickedZ.size} box đã tích) theo gốc #{clientIdOf(tracks, baseZNum)}</button>
+              <button
+                disabled={pickedZ.size === 0}
+                onClick={() => {
+                  const targetSpec = [...pickedZ].map((n) => clientIdOf(tracks, n)).join(',');
+                  onAlignZ(baseZNum, targetSpec, alignZFrames, 'resize');
+                }}
+                style={{ fontWeight: 700, padding: '3px 12px', background: pickedZ.size ? '#7c3aed' : undefined, color: pickedZ.size ? '#fff' : undefined, borderRadius: 4, border: pickedZ.size ? '1px solid #6d28d9' : undefined }}
+                title={`Thay vì dời box, giữ nguyên mặt trên và tăng/điều chỉnh chiều cao (sz) của ${pickedZ.size} box đã tích để đáy khớp đúng đáy của box gốc #${clientIdOf(tracks, baseZNum)} (hoàn tác được bằng Ctrl+Z)`}
+              >↕ Tăng chiều cao =z ({pickedZ.size} box)</button>
+            </div>
+          )}
+          {onRotate180 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5, paddingLeft: onAlignZ ? 14 : 0, borderLeft: onAlignZ ? '2px solid #bfdbfe' : undefined }}>
+              <b style={{ color: '#1e3a8a', fontSize: 13 }} title="Xoay nhanh 180° (đảo ngược hướng yaw) theo ID hiển thị và Frame">🔄 Xoay 180°:</b>
+              <span>ID</span>
+              <input
+                value={rotId} onChange={(e) => setRotId(e.target.value)} placeholder="VD: 150" style={{ width: 52, padding: '2px 4px' }}
+                title="Nhập ID hiển thị của object (ví dụ 150)"
+              />
+              <span>Frame</span>
+              <input
+                value={rotFrames} onChange={(e) => setRotFrames(e.target.value)} placeholder="all / 10-30" style={{ width: 72, padding: '2px 4px' }}
+                title="Nhập 'all' để xoay mọi keyframe, hoặc '15', '10-30', '5,12'"
+              />
+              <button
+                onClick={() => {
+                  const raw = Number(rotId.replace(/\D+/g, ''));
+                  if (!Number.isInteger(raw) || raw <= 0) return;
+                  const num = numOfClientId(tracks, raw) ?? (raw <= tracks.length ? raw : null);
+                  if (num !== null) onRotate180(num, rotFrames);
+                }}
+                style={{ fontWeight: 700, padding: '2px 10px' }}
+                title="Xoay 180° cho ID và Frame đã nhập (hoàn tác bằng Ctrl+Z)"
+              >↻ Xoay 180°</button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* KHUNG 2: BỘ LỌC DANH SÁCH & TÌM CẢNH BÁO — Các nút lọc dạng thẻ rõ ràng, dễ bấm */}
+      <div style={{ marginBottom: 8, padding: '6px 10px', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: 6, display: 'flex', flexWrap: 'wrap', gap: '6px 10px', alignItems: 'center' }}>
+        <span style={{ fontWeight: 700, color: '#334155' }}>🔍 Lọc ({shown.length}/{rows.length}):</span>
+        <select value={label} onChange={(e) => setLabel(e.target.value)} style={{ padding: '2px 6px', borderRadius: 4 }}>
+          <option value="">Tất cả nhãn</option>
+          {labels.map((l) => <option key={l} value={l}>{l}</option>)}
+        </select>
+        <label style={pillLabel(onlyZNear, 'blue')} title="Chỉ hiện các object có frame mà cao độ đáy z lệch quá 10 cm so với các box xung quanh trong bán kính 5 m">
+          <input type="checkbox" checked={onlyZNear} onChange={(e) => setOnlyZNear(e.target.checked)} /> ⚠ Lệch z 5m
+        </label>
+        <label style={pillLabel(onlyOverlap)} title="Chỉ hiện các object chồng lên object khác ở ít nhất một frame">
+          <input type="checkbox" checked={onlyOverlap} onChange={(e) => setOnlyOverlap(e.target.checked)} /> ⚠ Chồng lấn
+        </label>
+        <label style={pillLabel(onlyJumps)} title="Chỉ hiện các object có cảnh báo đi xa bất thường">
+          <input type="checkbox" checked={onlyJumps} onChange={(e) => setOnlyJumps(e.target.checked)} /> ⚠ Đi xa
+        </label>
+        <label style={pillLabel(onlyMissing)} title="Chỉ hiện các object thiếu keyframe outside">
+          <input type="checkbox" checked={onlyMissing} onChange={(e) => setOnlyMissing(e.target.checked)} /> ⚠ Thiếu KF outside
+        </label>
+        <label style={pillLabel(onlyHints)} title="Chỉ hiện các object có gợi ý đổi thuộc tính (attribute)">
+          <input type="checkbox" checked={onlyHints} onChange={(e) => setOnlyHints(e.target.checked)} /> ! Gợi ý attribute
+        </label>
+        <label style={pillLabel(onlyMade, 'blue')} title="Chỉ hiện các object do chính tool tạo">
+          <input type="checkbox" checked={onlyMade} onChange={(e) => setOnlyMade(e.target.checked)} /> 🛠 Do tool tạo
+        </label>
+        <button
+          onClick={nextFlag}
+          disabled={flagCount === 0}
+          style={{ fontWeight: 700, padding: '2px 10px', background: flagCount ? '#f59e0b' : undefined, color: flagCount ? '#fff' : undefined, borderRadius: 4, border: flagCount ? '1px solid #d97706' : undefined }}
+          title={hint('table.nextFlag', 'Nhảy tới object có cảnh báo tiếp theo')}
+        >⚑ Flag tiếp{flagCount ? ` (${flagCount})` : ''}</button>
+        {flagNote && <span style={{ color: '#7a4b00' }}>{flagNote}</span>}
+        <span style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span title="Khoảng cách từ ego tới tâm box">
+            📏 Cách ego:{' '}
+            <select value={distMode} onChange={(e) => setDistMode(e.target.value as 'frame' | 'min')}>
+              <option value="frame">tại frame</option>
+              <option value="min">gần nhất</option>
+            </select>{' '}
+            {distMode === 'frame' && (
+              <>
+                <input type="number" min={start} max={stop} value={distFrame} style={{ width: 56 }}
+                  onChange={(e) => { const v = Math.round(Number(e.target.value)); if (Number.isFinite(v)) setDistFrame(Math.min(stop, Math.max(start, v))); }} />
+                {cvatFrame !== null && cvatFrame !== distFrame && <button onClick={() => setDistFrame(cvatFrame)} title="Đo tại frame đang mở trên CVAT">↺ ({cvatFrame})</button>}
+              </>
+            )}
+          </span>
           {locked ? (
-            <>
-              <b style={{ color: '#7a4b00' }} title="ID gốc đã khóa: không xóa được, chỉ chỉnh sửa. Object ngoài danh sách (🔓) xóa được.">🔒 Đã khóa {locked.length} ID gốc</b>{' '}
-              <button onClick={onUnlock} style={{ padding: '0 5px' }} title="Mở khóa: quay về chỉ xóa được object do tool tạo">mở khóa</button>
-            </>
+            <span>
+              <b style={{ color: '#7a4b00' }}>🔒 Khóa {locked.length} ID</b>{' '}
+              <button onClick={onUnlock} style={{ padding: '0 5px' }}>mở</button>
+            </span>
           ) : (
-            <button onClick={onLock} style={{ padding: '0 5px' }} title="Chụp danh sách ID hiện có trên server làm ID gốc: các ID này không bao giờ xóa được; object ngoài danh sách (vẽ thêm trên CVAT hoặc tạo trên tool) xóa được">🔒 Khóa danh sách ID gốc</button>
+            <button onClick={onLock} style={{ padding: '0 6px' }} title="Khóa danh sách ID gốc hiện có trên server">🔒 Khóa ID gốc</button>
+          )}
+          {seen.size > 0 && (
+            <span>
+              <span style={SEEN_STYLE}>Đã xem</span>: {rows.filter((r) => seen.has(r.id)).length}{' '}
+              <button onClick={() => { void askConfirm({ title: 'Bỏ đánh dấu đã xem', message: 'Bỏ đánh dấu "đã xem" của mọi object trong job này?', confirmLabel: 'Bỏ đánh dấu' }).then((ok) => { if (ok) seenStore.clear(jobId); }); }} style={{ padding: '0 5px' }}>↺</button>
+            </span>
           )}
         </span>
-        {seen.size > 0 && (
-          <span style={{ marginLeft: 10 }} title="ID gạch chân = object đã mở xem trong Batch Review (lưu theo job)">
-            <span style={SEEN_STYLE}>ID</span> đã xem: {rows.filter((r) => seen.has(r.id)).length}{' '}
-            <button onClick={() => { void askConfirm({ title: 'Bỏ đánh dấu đã xem', message: 'Bỏ đánh dấu "đã xem" của mọi object trong job này?', confirmLabel: 'Bỏ đánh dấu' }).then((ok) => { if (ok) seenStore.clear(jobId); }); }} style={{ padding: '0 5px' }}>↺ bỏ đánh dấu</button>
-          </span>
-        )}
-      </div>
-      <div style={{ marginBottom: 6 }} title="Khoảng cách từ ego (gốc toạ độ) tới tâm box, trên mặt phẳng ngang. Bấm tiêu đề cột 📏 để sắp xếp gần → xa, bấm lần nữa để đảo chiều.">
-        📏 Khoảng cách tới ego:{' '}
-        <select value={distMode} onChange={(e) => setDistMode(e.target.value as 'frame' | 'min')}>
-          <option value="frame">tại frame</option>
-          <option value="min">gần nhất trên cả track</option>
-        </select>{' '}
-        {distMode === 'frame' && (
-          <>
-            <input type="number" min={start} max={stop} value={distFrame} style={{ width: 64 }}
-              onChange={(e) => { const v = Math.round(Number(e.target.value)); if (Number.isFinite(v)) setDistFrame(Math.min(stop, Math.max(start, v))); }} />
-            {cvatFrame !== null && cvatFrame !== distFrame && <button onClick={() => setDistFrame(cvatFrame)} title="Đo tại frame đang mở trên CVAT">↺ frame CVAT ({cvatFrame})</button>}
-          </>
-        )}
       </div>
       <table ref={tableRef} style={{ borderCollapse: 'collapse', width: '100%' }}>
         <thead>
-          <tr>{th('num', 'ID')}<th style={{ ...headCell, textAlign: 'left' }}>Nhãn</th><th style={{ ...headCell, textAlign: 'left' }} title="Attribute của object; attribute đổi theo frame hiện các giá trị lần lượt (a → b)">Attribute</th>{th('assigned', 'Được gán')}{th('outside', 'Outside')}{th('missing', 'Outside thiếu KF')}{th('jumps', '⚠ đi xa')}{th('issues', incomplete.size ? '⚠ luật QC ⏳' : '⚠ luật QC', incomplete.size ? `${incomplete.size} object chưa đủ dữ liệu (viền vàng). ${pendingTip}` : undefined)}{th('drift', '⚠ trôi box')}{th('overlap', '⚠ chồng lấn')}{th('dist', '📏 cách ego (m)', distMode === 'frame' ? `Khoảng cách tới ego tại frame ${distFrame}; — = không có box ở frame đó (luôn xếp cuối)` : 'Khoảng cách gần nhất tới ego trên cả track')}<th style={{ ...headCell, textAlign: 'left' }}>Khoảng frame</th><th style={headCell}>KF</th><th style={headCell} /></tr>
+          <tr>
+            {onAlignZ && (
+              <>
+                <th style={{ ...headCell, textAlign: 'center', width: 42 }} title="Chọn 1 box làm GỐC chuẩn cao độ đáy (z − sz/2)">◉ Gốc</th>
+                <th
+                  style={{ ...headCell, textAlign: 'center', width: 46, cursor: 'pointer' }}
+                  title="Tích chọn các box cần căn đáy z theo box gốc (bấm tiêu đề cột để tích / bỏ tích tất cả dòng đang hiện)"
+                  onClick={() => {
+                    const cand = shown.map((r) => r.num).filter((n) => n !== baseZNum);
+                    const allChecked = cand.length > 0 && cand.every((n) => pickedZ.has(n));
+                    setPickedZ(allChecked ? new Set() : new Set(cand));
+                  }}
+                >☑ =z</th>
+              </>
+            )}
+            {th('num', 'ID')}<th style={{ ...headCell, textAlign: 'left' }}>Nhãn</th><th style={{ ...headCell, textAlign: 'left' }} title="Attribute của object; attribute đổi theo frame hiện các giá trị lần lượt (a → b)">Attribute</th>{th('assigned', 'Được gán')}{th('outside', 'Outside')}{th('missing', 'Outside thiếu KF')}{th('jumps', '⚠ đi xa')}{th('issues', incomplete.size ? '⚠ luật QC ⏳' : '⚠ luật QC', incomplete.size ? `${incomplete.size} object chưa đủ dữ liệu (viền vàng). ${pendingTip}` : undefined)}{th('drift', '⚠ trôi box')}{th('overlap', '⚠ chồng lấn')}{th('znear', '⚠ lệch z 5m', 'Số frame có đáy box (z − sz/2) lệch quá 10 cm so với các box xung quanh trong bán kính 5 m (quét tự động trên cả job). Bấm đúp vào ô này để mở thẳng Batch Review tại frame lệch z đầu tiên.')}{th('dist', '📏 cách ego (m)', distMode === 'frame' ? `Khoảng cách tới ego tại frame ${distFrame}; — = không có box ở frame đó (luôn xếp cuối)` : 'Khoảng cách gần nhất tới ego trên cả track')}<th style={{ ...headCell, textAlign: 'left' }}>Khoảng frame</th><th style={headCell}>KF</th><th style={headCell} />
+          </tr>
         </thead>
         <tbody>
           {shown.map((r, i) => (
@@ -250,6 +415,26 @@ export function ObjectTable({ jobId, onRelocate, locked, onLock, onUnlock, flags
               }}
               style={{ cursor: 'pointer', userSelect: 'none', borderTop: '1px solid #ddd', background: r.num === selectedNum ? SEL_BG : r.made === 'draft' ? '#dff5df' : r.made === 'server' ? '#e3ecff' : i % 2 ? ODD_BG : undefined }}
             >
+              {onAlignZ && (
+                <>
+                  <td
+                    style={{ textAlign: 'center', background: r.num === baseZNum ? '#bae6fd' : undefined }}
+                    onClick={(e) => { e.stopPropagation(); chooseBaseZ(r.num); }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    title={`Chọn #${clientIdOf(tracks, r.num)} làm box GỐC chuẩn cao độ đáy z`}
+                  >
+                    <input type="radio" name="cvla-base-z" checked={r.num === baseZNum} onChange={() => chooseBaseZ(r.num)} style={{ cursor: 'pointer' }} />
+                  </td>
+                  <td
+                    style={{ textAlign: 'center', background: pickedZ.has(r.num) ? '#dbeafe' : undefined }}
+                    onClick={(e) => { e.stopPropagation(); togglePickZ(r.num); }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    title={r.num === baseZNum ? 'Đây đang là box gốc' : `Tích để căn đáy z của #${clientIdOf(tracks, r.num)} theo box gốc #${clientIdOf(tracks, baseZNum)}`}
+                  >
+                    <input type="checkbox" disabled={r.num === baseZNum} checked={pickedZ.has(r.num)} onChange={() => togglePickZ(r.num)} style={{ cursor: r.num === baseZNum ? 'not-allowed' : 'pointer' }} />
+                  </td>
+                </>
+              )}
               <td><b style={seen.has(r.id) ? SEEN_STYLE : undefined} title={seen.has(r.id) ? 'Đã xem trong Batch Review' : undefined}>{clientIdOf(tracks, r.num)}</b>{clientIdOf(tracks, r.num) !== r.num ? <span style={{ color: '#999', fontSize: 10 }} title="Số thứ tự trong tool (CVAT đã cấp ID khác)"> (#{r.num})</span> : null} {r.made === 'draft' ? <span title="Object do tool tạo, đang trong NHÁP (chưa có trên CVAT)" style={{ background: '#2e9d3b', color: '#fff', fontSize: 10, padding: '0 4px', borderRadius: 3 }}>🛠 mới</span> : r.ext ? <span title="Object có trên server nhưng NGOÀI danh sách ID gốc đã khóa: xóa được" style={{ background: '#a05a00', color: '#fff', fontSize: 10, padding: '0 4px', borderRadius: 3 }}>🔓 ngoài list</span> : r.made === 'server' ? <span title="Object do tool tạo và đã upload; xóa được bằng tool" style={{ background: '#2f5fd0', color: '#fff', fontSize: 10, padding: '0 4px', borderRadius: 3 }}>🛠 tool</span> : <span style={{ color: "#999", fontSize: 10 }}>{locked?.includes(r.id) ? '🔒 ' : ''}db {r.id}</span>}</td><td>{r.label}</td>
               {(() => {
                 const at = attrsOf.get(r.num) ?? [];
@@ -267,6 +452,23 @@ export function ObjectTable({ jobId, onRelocate, locked, onLock, onUnlock, flags
               <td style={{ color: r.drift ? '#a0006e' : undefined, fontWeight: r.drift ? 700 : 400, ...(r.drift ? FLAG_CELL : null) }} title={r.drift ? `Toạ độ ego của box không đổi trong khi xe chạy (box đi theo xe), frame ${r.driftFrames.join(', ')}` : 'Không có trôi box'}>{r.drift}</td>
               <td style={{ color: ov(r) ? '#b45a00' : undefined, fontWeight: ov(r) ? 700 : 400, ...(ov(r) ? FLAG_CELL : null) }} title={overlapPairs.filter((p) => p.a === r.num || p.b === r.num).map((p) => `#${p.a}–#${p.b}: frame ${p.frames.join(', ')} (tối đa ${fmtIou(p.max)})`).join('\n')}>{ov(r)}</td>
               {(() => {
+                const zl = nearbyZMap?.get(r.num) ?? [];
+                const tip = zl.length
+                  ? `Đáy box lệch > 10 cm so với box xung quanh 5 m ở ${zl.length} frame (bấm đúp vào ô này để mở thẳng frame ${zl[0]!.frame}):\n`
+                    + zl.slice(0, 12).map((z) => `• Frame ${z.frame}: đáy ${z.myBottomZ.toFixed(2)} m vs #${z.refNum} (${z.refBottomZ.toFixed(2)} m, cách ${z.refDist.toFixed(1)} m, lệch ${Math.round(Math.abs(z.dz) * 100)} cm)`).join('\n')
+                    + (zl.length > 12 ? `\n… (+${zl.length - 12} frame)` : '')
+                  : 'Không có frame nào lệch z quá 10 cm so với các box xung quanh 5 m';
+                return (
+                  <td
+                    onDoubleClick={(e) => { if (zl.length) { e.stopPropagation(); onOpenAt(r.num, zl[0]!.frame); } }}
+                    style={{ color: zl.length ? '#0369a1' : undefined, fontWeight: zl.length ? 700 : 400, ...(zl.length ? FLAG_CELL : null) }}
+                    title={tip}
+                  >
+                    {zl.length}
+                  </td>
+                );
+              })()}
+              {(() => {
                 const d = dist.get(r.num);
                 return <td style={{ color: d && d.d > far ? '#999' : undefined }} title={d ? `${d.d.toFixed(2)} m tại frame ${d.frame}${d.d > far ? ` — ngoài ${far} m: không đo mặt đường` : ''}` : distMode === 'frame' ? `Không có box ở frame ${distFrame}` : 'Không có box'}>{d ? d.d.toFixed(1) : '—'}</td>;
               })()}
@@ -281,7 +483,7 @@ export function ObjectTable({ jobId, onRelocate, locked, onLock, onUnlock, flags
         const close = () => setCtx(null);
         const run = (f: () => void) => () => { close(); f(); };
         const first = fl.first;
-        const kindText = first ? (first.kind === 'motion' ? 'đi xa bất thường' : first.kind === 'sparse' ? 'ít điểm' : first.kind === 'drift' ? 'trôi box' : first.kind === 'overlap' ? 'chồng lấn' : `lỗi ${sym(first.kind)}`) : '';
+        const kindText = first ? (first.kind === 'motion' ? 'đi xa bất thường' : first.kind === 'sparse' ? 'ít điểm' : first.kind === 'drift' ? 'trôi box' : first.kind === 'overlap' ? 'chồng lấn' : first.kind === 'znear' ? 'lệch z 5m' : `lỗi ${sym(first.kind)}`) : '';
         const nHints = h(row);
         const wrapW = wrapRef.current?.getBoundingClientRect().width ?? 600;
         return (
@@ -294,6 +496,9 @@ export function ObjectTable({ jobId, onRelocate, locked, onLock, onUnlock, flags
               <button role="menuitem" disabled={!fl.motion.length} onClick={run(() => onIgnoreMotion(row.num))} title="Bỏ qua cảnh báo đi xa bất thường (Y: vật nhảy vị trí so với các frame trước) ở mọi frame đang báo của object này. Các object khác không bị ảnh hưởng; hoàn lại từng frame ở Batch Review.">🚫 Bỏ qua lỗi đi xa bất thường ({fl.motion.length})</button>
               <button role="menuitem" disabled={!first} onClick={run(() => first && onOpenAt(row.num, first.frame))} title="Mở Batch Review của object, cửa sổ bắt đầu ở frame có cờ cảnh báo sớm nhất (lỗi luật gồm D, đi xa bất thường, ít điểm, trôi box, chồng lấn)">⚑ Nhảy tới cờ cảnh báo đầu tiên{first ? ` (frame ${first.frame}: ${kindText})` : ' (không có)'}</button>
               <button role="menuitem" disabled={!nHints} onClick={run(() => onAcceptHints(row.num))} title="Chấp nhận mọi gợi ý attribute còn hiệu lực của object này, một lần hoàn tác">✔ Chấp nhận attribute gợi ý ({nHints})</button>
+              {onRotate180 && <button role="menuitem" onClick={run(() => onRotate180(row.num, 'all'))} title="Xoay 180° (đảo ngược hướng yaw) cho toàn bộ keyframe có box của object này (vào nháp, hoàn tác được)">🔄 Xoay 180° toàn bộ keyframe của object này</button>}
+              {onAlignZ && <button role="menuitem" onClick={run(() => onAlignZ(row.num, '5m', 'all', 'move'))} title="Lấy object này làm gốc, dời các box xung quanh 5 m (giữ nguyên chiều cao) để đáy z bằng đúng đáy của object này (hoàn tác được bằng Ctrl+Z)">📐 Lấy #{clientIdOf(tracks, row.num)} làm gốc: căn =z cho các box quanh 5m</button>}
+              {onAlignZ && <button role="menuitem" onClick={run(() => onAlignZ(row.num, '5m', 'all', 'resize'))} title="Lấy object này làm gốc, giữ nguyên mặt trên và tăng/điều chỉnh chiều cao (sz) các box xung quanh 5 m để đáy z khớp đúng đáy của object này (hoàn tác được bằng Ctrl+Z)">↕ Lấy #{clientIdOf(tracks, row.num)} làm gốc: tăng chiều cao =z cho các box quanh 5m</button>}
               <button role="menuitem" disabled={!lateOf.has(row.num)} onClick={run(() => onRelocate(row.num))} title={lateOf.has(row.num) ? `Object xuất hiện từ frame ${lateOf.get(row.num)}: outside toàn bộ ID này, tạo ID mới (outside tới lúc xuất hiện rồi sao chép box). Có hộp xác nhận, chỉ nằm trong nháp.` : 'Chỉ dùng được cho object xuất hiện muộn (chưa có keyframe nào từ frame đầu job)'}>⇢ Chuyển sang ID mới (xuất hiện muộn)</button>
               <hr />
               <button role="menuitem" onClick={run(() => onOpen(row.num, row.first))}>▶ Mở Batch Review (từ frame đầu)</button>

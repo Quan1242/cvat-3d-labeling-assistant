@@ -5,6 +5,7 @@ export interface ColorSettings {
   groundLocal: string; // vạch mặt đường local (đo riêng)
   groundEgo: string; // vạch mặt đường ego (z = 0)
   groundPw: string; // vạch mặt đường patchwork++
+  groundNearby: string; // vạch cao độ đáy các box xung quanh
   frameKey: string; // viền frame: keyframe
   frameInterp: string; // nội suy
   frameHold: string; // giữ nguyên
@@ -14,7 +15,7 @@ export interface ColorSettings {
 
 export const DEFAULT_COLORS: ColorSettings = {
   point: '', viewBg: '#0b0f14',
-  groundLocal: '#7cfc00', groundEgo: '#ffd400', groundPw: '#c084fc',
+  groundLocal: '#7cfc00', groundEgo: '#ffd400', groundPw: '#c084fc', groundNearby: '#38bdf8',
   frameKey: '#22c55e', frameInterp: '#38bdf8', frameHold: '#f59e0b', frameOutside: '#ef4444', frameNone: '#9ca3af',
 };
 

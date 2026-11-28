@@ -10,7 +10,7 @@ export interface GpuParams {
   view: 0 | 1 | 2; // 0 trên, 1 bên, 2 trước
   size: number; // px CSS của ô
   half: number;
-  zClip: number; slab: number; slabFront: number; colorHalf: number;
+  zClip: number; slab: number; slabFront: number; colorHalf: number; wMax?: number;
   dot: number; // px CSS
   pan: [number, number, number]; // tâm khung nhìn (u, v, w) khi dời bằng chuột phải; [0, 0, 0] = tâm box
   color: [number, number, number] | null; // màu cố định (0–1); null = tô theo độ cao
@@ -22,7 +22,7 @@ export interface GpuParams {
 const BUCKETS = 8;
 const VERT = `
 attribute vec3 a_pos;
-uniform float u_view, u_size, u_half, u_zClip, u_slab, u_slabFront, u_colorHalf, u_dotPx, u_dpr, u_misfit, u_useSolid, u_alpha;
+uniform float u_view, u_size, u_half, u_zClip, u_slab, u_slabFront, u_wMax, u_colorHalf, u_dotPx, u_dpr, u_misfit, u_useSolid, u_alpha;
 uniform vec3 u_bc, u_bs, u_pan, u_solid;
 varying vec4 v_col;
 vec3 hsl2rgb(float h, float s, float l) {
@@ -48,6 +48,7 @@ void main() {
     vis = step(abs(q.y), u_half) * step(abs(q.z), u_half) * step(abs(p.x), u_slabFront);
     s = vec2(c + q.y * k, c - q.z * k);
   }
+  vis *= step(p.z, u_wMax);
   gl_Position = vis > 0.5 ? vec4(s.x / u_size * 2.0 - 1.0, 1.0 - s.y / u_size * 2.0, 0.0, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
   gl_PointSize = u_dotPx;
   float t = (p.z + u_colorHalf) / (2.0 * u_colorHalf);
@@ -97,7 +98,7 @@ function init(): Gl | null {
     gl.linkProgram(prog);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) ?? 'link');
     const u: Record<string, WebGLUniformLocation | null> = {};
-    for (const n of ['u_view', 'u_size', 'u_half', 'u_zClip', 'u_slab', 'u_slabFront', 'u_colorHalf', 'u_dotPx', 'u_dpr', 'u_misfit', 'u_bc', 'u_bs', 'u_pan', 'u_useSolid', 'u_solid', 'u_alpha']) u[n] = gl.getUniformLocation(prog, n);
+    for (const n of ['u_view', 'u_size', 'u_half', 'u_zClip', 'u_slab', 'u_slabFront', 'u_wMax', 'u_colorHalf', 'u_dotPx', 'u_dpr', 'u_misfit', 'u_bc', 'u_bs', 'u_pan', 'u_useSolid', 'u_solid', 'u_alpha']) u[n] = gl.getUniformLocation(prog, n);
     canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); lost = true; });
     canvas.addEventListener('webglcontextrestored', () => { lost = false; state = null; });
     state = { canvas, gl, prog, u, aPos: gl.getAttribLocation(prog, 'a_pos'), buffers: new Map() };
@@ -150,7 +151,7 @@ export function drawPointsGpu(ctx: CanvasRenderingContext2D, loc: Local, p: GpuP
       gl.vertexAttribPointer(g.aPos, 3, gl.FLOAT, false, 0, 0);
       const u = g.u;
       gl.uniform1f(u.u_view!, p.view); gl.uniform1f(u.u_size!, p.size); gl.uniform1f(u.u_half!, p.half);
-      gl.uniform1f(u.u_zClip!, p.zClip); gl.uniform1f(u.u_slab!, p.slab); gl.uniform1f(u.u_slabFront!, p.slabFront);
+      gl.uniform1f(u.u_zClip!, p.zClip); gl.uniform1f(u.u_slab!, p.slab); gl.uniform1f(u.u_slabFront!, p.slabFront); gl.uniform1f(u.u_wMax!, p.wMax ?? 1e9);
       gl.uniform1f(u.u_colorHalf!, p.colorHalf); gl.uniform1f(u.u_dotPx!, Math.max(1, p.dot * dpr)); gl.uniform1f(u.u_dpr!, dpr);
       gl.uniform1f(u.u_misfit!, p.misfit ? 1 : 0);
       gl.uniform3f(u.u_bc!, p.misfit?.cu ?? 0, p.misfit?.cv ?? 0, p.misfit?.cw ?? 0);

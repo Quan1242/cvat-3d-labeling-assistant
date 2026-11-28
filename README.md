@@ -7,7 +7,7 @@ Extension cho trình duyệt **Edge / Chrome** (và bản thử cho Firefox) gi�
 ## Bắt đầu nhanh
 
 1. **Cài:** có hai cách, chọn một.
-   - **Từ bản phát hành:** tải file `cvat-3d-labeling-assistant-<phiên bản>.zip` ở trang **Releases**, giải nén. Mở `edge://extensions` → bật **Developer mode** → **Load unpacked** → chọn thư mục vừa giải nén.
+   - **Từ bản phát hành (nhanh nhất, không cần cài gì):** tải file `cvat-3d-labeling-assistant-<phiên bản>.zip` ở trang [**Releases**](https://github.com/Quan1242/cvat-3d-labeling-assistant/releases/latest), giải nén. Mở `edge://extensions` → bật **Developer mode** → **Load unpacked** → chọn thư mục vừa giải nén.
    - **Tự build từ mã nguồn:** clone repo, rồi chạy `build.bat` (Windows) hoặc `./build.sh` (Linux / macOS) trong thư mục repo. Script tự kiểm tra và `git pull` bản mới trên GitHub (chỉ khi không có thay đổi chưa commit), cài **Node.js 18 trở lên** nếu máy thiếu hoặc quá cũ (Windows dùng `winget`, Linux dùng `nvm`), chạy `npm install` và `npm run build`. Xong, mở `edge://extensions` → **Developer mode** → **Load unpacked** → chọn thư mục `dist`. Thêm `--run` cho `build.sh` để mở luôn Chrome / Chromium / Edge có nạp extension.
 2. **Thêm máy chủ CVAT:** tool không có sẵn máy chủ nào. Mở một job (`https://<máy-chủ>/tasks/<id>/jobs/<id>`), bấm biểu tượng extension: trang **Cài đặt** tự mở với tên miền điền sẵn → **Thêm** → đồng ý khi trình duyệt hỏi quyền → bấm biểu tượng extension lần nữa để bật tool.
 3. **Nhập ngưỡng cảnh báo:** vào tab **Threshold** và thêm rule cho các lỗi bạn muốn tool báo (xem [Threshold](#threshold-ngưỡng-cảnh-báo)). Chưa có rule thì tool không báo lỗi nào.

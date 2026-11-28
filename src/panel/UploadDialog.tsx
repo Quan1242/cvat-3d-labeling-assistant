@@ -32,6 +32,8 @@ export function UploadDialog({ baseline, working, job, labels, onClose, onReload
   const [okRevert, setOkRevert] = useState(false);
   const [autoReload, setAutoReloadState] = useState(() => { try { return kv.get('cvla-autoreload') !== '0'; } catch { return true; } });
   const setAutoReload = (v: boolean) => { setAutoReloadState(v); try { kv.set('cvla-autoreload', v ? '1' : '0'); } catch { /* bỏ qua */ } };
+  const [forceOverwrite, setForceOverwriteState] = useState(() => { try { return kv.get('cvla-force-upload') !== '0'; } catch { return true; } });
+  const setForceOverwrite = (v: boolean) => { setForceOverwriteState(v); try { kv.set('cvla-force-upload', v ? '1' : '0'); } catch { /* bỏ qua */ } };
 
   const plan = useMemo(() => buildUploadPlan(baseline, working, job.stop_frame, includeOthers, bake), [baseline, working, job, includeOthers, bake]);
   const names = useMemo(() => new Map(labels.map((l) => [l.id, l.name])), [labels]);
@@ -58,12 +60,12 @@ export function UploadDialog({ baseline, working, job, labels, onClose, onReload
     void rpc<{ last: LastInfo | null }>((reqId) => ({ type: 'revertInfo', reqId })).then((r) => setLast(r.last));
   }, [result]);
 
-  const run = async (real: boolean) => {
+  const run = async (real: boolean, force = forceOverwrite) => {
     setBusy(true);
     setResult(null);
     const r = await rpc<UploadResult>((reqId) => ({
       type: 'upload', reqId,
-      req: { real, changed: plan.changed, created: plan.created, expected: plan.expected, baselineIds: baseline.tracks.map((t) => t.id!), stopFrame: job.stop_frame },
+      req: { real, force, changed: plan.changed, created: plan.created, expected: plan.expected, baselineIds: baseline.tracks.map((t) => t.id!), stopFrame: job.stop_frame },
     }));
     setBusy(false);
     setResult(r);
@@ -173,6 +175,11 @@ export function UploadDialog({ baseline, working, job, labels, onClose, onReload
         >⬆ Gửi lên CVAT</button>
         <span style={{ fontSize: 11, color: '#555' }}>Tool vẫn tự kiểm tra xung đột / ID / luật trước khi ghi và lưu nhật ký để hoàn nguyên.</span>
       </div>
+      <div style={{ fontSize: 11, color: '#555', marginBottom: 4 }}>
+        <label title="Khi bật: nếu track đã bị sửa trên CVAT kể từ lúc mở tool, vẫn ghi đè bằng bản nháp hiện tại thay vì báo lỗi conflict (vẫn lưu nhật ký server trước khi ghi để hoàn nguyên được).">
+          <input type="checkbox" checked={forceOverwrite} onChange={(e) => setForceOverwrite(e.target.checked)} /> Tự <b>ghi đè khi xung đột</b> (không chặn nếu track đã đổi trên server)
+        </label>
+      </div>
       <div style={{ fontSize: 11, color: '#555' }}>
         <label><input type="checkbox" checked={autoReload} onChange={(e) => setAutoReload(e.target.checked)} /> Sau khi upload thành công, <b>tự tải lại tab CVAT</b> rồi mở lại tool</label>{' '}
         (nếu CVAT đang có thay đổi chưa lưu, trình duyệt sẽ hỏi trước khi tải lại). Chưa tải lại thì <b>đừng bấm Save trong CVAT</b>, vì giao diện CVAT còn giữ bản cũ và có thể ghi đè.
@@ -183,6 +190,13 @@ export function UploadDialog({ baseline, working, job, labels, onClose, onReload
         <div ref={resultBox} style={{ margin: '8px 0', padding: 6, border: `1px solid ${result.ok ? '#0a0' : '#b00'}`, background: result.ok ? '#e8ffe8' : '#fdd' }}>
           <b>{result.ok ? (result.sent ? 'Thành công' : 'Chạy thử đạt') : 'Không thành công'}</b> · bước: {result.stage}
           <div>{result.message}</div>
+          {!result.ok && result.stage === 'conflict' && !busy && (
+            <button
+              onClick={() => run(true, true)}
+              style={{ marginTop: 6, fontWeight: 700, background: '#ea580c', color: '#fff', border: '1px solid #c2410c', borderRadius: 4, padding: '3px 10px' }}
+              title="Bỏ qua cảnh báo xung đột và ghi đè các track này lên CVAT bằng bản nháp hiện tại (vẫn lưu bản server hiện tại vào nhật ký để hoàn nguyên)"
+            >⚡ Ghi đè lên CVAT ngay</button>
+          )}
           {result.ok && result.sent && <button onClick={onReload}>Về Batch Review ngay</button>}
         </div>
       )}

@@ -1,0 +1,43 @@
+name: Build & Release
+
+# Đẩy tag dạng v1.2.3 (hoặc bấm "Run workflow") → tự build và đăng file zip lên Releases.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Đóng gói
+        id: pkg
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          ZIP=cvat-3d-labeling-assistant-$VER.zip
+          (cd dist && zip -r "../$ZIP" .)
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "tag=${GITHUB_REF_NAME#refs/tags/}" >> "$GITHUB_OUTPUT"
+          echo "ver=v$VER" >> "$GITHUB_OUTPUT"
+      - name: Đăng Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || steps.pkg.outputs.ver }}
+          NOTES="Tải file zip → giải nén → mở edge://extensions (hoặc chrome://extensions) → bật Developer mode → Load unpacked → chọn thư mục vừa giải nén."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${{ steps.pkg.outputs.zip }}" --clobber
+          else
+            gh release create "$TAG" "${{ steps.pkg.outputs.zip }}" --title "$TAG" --notes "$NOTES" --target "$GITHUB_SHA"
+          fi

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { parseCuboid } from '../src/shared/cuboid';
 import {
   dragCorner,
-  applyLocalBox, dragEdge, dragMove, dragRotate, dragRotateRel, dragYawByX, handleOffset, hitTest, identityBox, upsertKeyframe,
+  applyLocalBox, dragEdge, dragMove, dragOther, dragRotate, dragRotateRel, dragYawByX, handleOffset, hitTest, hitTestOther, identityBox, rotateHandlePos, upsertKeyframe,
 } from '../src/shared/edit';
 import { stateAt } from '../src/shared/interp';
 import { shape, track } from './fixtures';
@@ -71,6 +71,25 @@ describe('hitTest', () => {
     {
     expect(hitTest('top', b, 5, 5, size, half)).toBeNull();
   }
+  });
+  it('view Bên / Trước: có tay nắm xoay khi bật tiltOn, ẩn khi tắt tiltOn, và không che cạnh kế bên', () => {
+    const [sx, sy] = rotateHandlePos('side', b, size, half);
+    expect(hitTest('side', b, sx, sy, size, half, 4, true)).toEqual({ mode: 'rotate' });
+    expect(hitTest('side', b, sx, sy, size, half, 4, false)).toBeNull();
+    const [fx, fy] = rotateHandlePos('front', b, size, half);
+    expect(hitTest('front', b, fx, fy, size, half, 4, true)).toEqual({ mode: 'rotate' });
+    expect(hitTest('front', b, fx, fy, size, half, 4, false)).toBeNull();
+    for (const [sz, hf] of [[200, 10], [300, 5], [150, 20]] as const) {
+      const k = sz / (2 * hf), c = sz / 2;
+      expect(hitTest('side', b, c + (b.sx / 2) * k - 1, c, sz, hf)).toEqual({ mode: 'edge', axis: 'u', sign: 1 });
+      expect(hitTest('front', b, c, c - (b.sz / 2) * k + 1, sz, hf)).toEqual({ mode: 'edge', axis: 'w', sign: 1 });
+    }
+    // Box phụ trên view Bên / Trước không nhận tay nắm xoay ảo
+    const other = { cu: 2, cv: -1, cw: 0, dyaw: Math.PI, sx: 4, sy: 2, sz: 1.5 };
+    const [osx, osy] = rotateHandlePos('side', { ...other, dyaw: 0 }, size, half);
+    expect(hitTestOther('side', other, osx, osy, size, half)).toBeNull();
+    const [ofx, ofy] = rotateHandlePos('front', { ...other, dyaw: 0 }, size, half);
+    expect(hitTestOther('front', other, ofx, ofy, size, half)).toBeNull();
   });
 });
 
@@ -160,5 +179,21 @@ describe('kéo góc: đổi cả hai cạnh cùng lúc', () => {
     expect(r.cv - r.sy / 2).toBeCloseTo(b.cv - b.sy / 2); // cạnh đối diện (phía -v) đứng yên
     expect(r.cu - r.sx / 2).toBeCloseTo(b.cu - b.sx / 2); // cạnh đối diện (phía -u) đứng yên
   }
+  });
+});
+
+describe('sửa box xung quanh 5 m (hitTestOther & dragOther)', () => {
+  it('dời, kéo cạnh đáy theo z trên view Bên, và kéo cạnh trên view Trên cho box xung quanh', () => {
+    const other = { cu: 2, cv: -1, cw: -0.2, dyaw: 0, sx: 4, sy: 1.8, sz: 1.5 };
+    const size = 400, half = 10, k = size / (2 * half), c = size / 2;
+    // View Bên: kéo cạnh đáy (w, sign = -1) xuống 0.3 m -> đỉnh trên cố định, đáy hạ 0.3 m
+    const bottomY = c - (other.cw - other.sz / 2) * k;
+    const centerX = c + other.cu * k;
+    const hitBottom = hitTestOther('side', other, centerX, bottomY, size, half);
+    expect(hitBottom).toEqual({ mode: 'edge', axis: 'w', sign: -1 });
+    const resized = dragOther('side', other, hitBottom!, centerX, bottomY, centerX, bottomY + 0.3 * k, size, half);
+    expect(resized.sz).toBeCloseTo(other.sz + 0.3, 5);
+    expect(resized.cw + resized.sz / 2).toBeCloseTo(other.cw + other.sz / 2, 5); // mặt trên đứng yên
+    expect(resized.cw - resized.sz / 2).toBeCloseTo(other.cw - other.sz / 2 - 0.3, 5); // đáy hạ 0.3 m
   });
 });

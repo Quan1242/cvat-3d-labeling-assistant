@@ -14,6 +14,7 @@ export interface LocalBox {
   // Xoay thêm quanh trục RIÊNG của box (rad): droll quanh trục dọc (u), dpitch quanh trục ngang (v). Mặc định 0.
   droll?: number; dpitch?: number;
   color?: string; // chỉ để vẽ box phụ (gợi ý vật chưa gán nhãn…) bằng màu riêng
+  label?: string; // nhãn hiển thị cạnh box phụ (ví dụ "#3 z=-1.52")
 }
 
 export const identityBox = (c: Cuboid): LocalBox => ({ cu: 0, cv: 0, cw: 0, dyaw: 0, sx: c.sx, sy: c.sy, sz: c.sz });
@@ -160,10 +161,18 @@ export function screenRect(view: View, b: LocalBox, size: number, half: number) 
   return { left: c + (b.cv - hv) * k, right: c + (b.cv + hv) * k, top: c - (b.cw + hw) * k, bottom: c - (b.cw - hw) * k };
 }
 
-export function hitTest(view: View, b: LocalBox, px: number, py: number, size: number, half: number, tol = 4): Hit {
+/** Toạ độ màn hình (px) của tay nắm xoay trên từng view (box chưa xoay: dyaw = dpitch = droll = 0). */
+export function rotateHandlePos(view: View, b: LocalBox, size: number, half: number): [number, number] {
   const k = size / (2 * half), c = size / 2;
-  if (view === 'top') {
-    const tx = c - b.cv * k, ty = c - (b.cu + b.sx / 2 + handleOffset(k)) * k; // đầu mũi tên
+  const off = handleOffset(k);
+  if (view === 'top') return [c - b.cv * k, c - (b.cu + b.sx / 2 + off) * k]; // đầu mũi tên (+u)
+  if (view === 'side') return [c + (b.cu + b.sx / 2 + off) * k, c - b.cw * k]; // đầu mũi tên (+u)
+  return [c + b.cv * k, c - (b.cw + b.sz / 2 + off) * k]; // đỉnh trên (+w)
+}
+
+export function hitTest(view: View, b: LocalBox, px: number, py: number, size: number, half: number, tol = 4, tiltOn = true): Hit {
+  if (view === 'top' || tiltOn) {
+    const [tx, ty] = rotateHandlePos(view, b, size, half);
     if (Math.hypot(px - tx, py - ty) <= 6) return { mode: 'rotate' };
   }
   const r = screenRect(view, b, size, half);
@@ -191,6 +200,72 @@ export function hitTest(view: View, b: LocalBox, px: number, py: number, size: n
     return { mode: 'edge', axis: best.e[0], sign: best.e[1] };
   }
   return { mode: 'move' };
+}
+
+/** Hit-test một box phụ (box xung quanh 5 m / box chồng lấn, có tâm cu/cv/cw và góc lệch dyaw bất kỳ) để dời, đổi cỡ cạnh/góc hoặc xoay. */
+export function hitTestOther(view: View, b: LocalBox, px: number, py: number, size: number, half: number, tol = 4): Hit {
+  const k = size / (2 * half), c = size / 2;
+  if (view === 'top') {
+    const cx = c - b.cv * k, cy = c - b.cu * k;
+    const dx = px - cx, dy = py - cy;
+    const cs = Math.cos(b.dyaw), sn = Math.sin(b.dyaw);
+    const lx = c + dx * cs - dy * sn;
+    const ly = c + dx * sn + dy * cs;
+    return hitTest('top', { ...b, cu: 0, cv: 0, cw: 0, dyaw: 0 }, lx, ly, size, half, tol);
+  }
+  const cs = Math.abs(Math.cos(b.dyaw)), sn = Math.abs(Math.sin(b.dyaw));
+  const sx = b.sx * cs + b.sy * sn, sy = b.sx * sn + b.sy * cs;
+  return hitTest(view, { ...b, dyaw: 0, sx, sy }, px, py, size, half, tol, false);
+}
+
+/** Kéo sửa một box phụ (dời vị trí, kéo cạnh / góc đổi kích thước, hoặc kéo tay nắm / giữ Alt để xoay yaw). */
+export function dragOther(
+  view: View, base: LocalBox, hit: NonNullable<Hit>, x0: number, y0: number, px: number, py: number, size: number, half: number, altKey = false,
+): LocalBox {
+  const k = size / (2 * half), c = size / 2;
+  const dx = px - x0, dy = py - y0;
+  const rotating = hit.mode === 'rotate' || (hit.mode === 'move' && altKey);
+  if (rotating) {
+    if (view === 'top') {
+      const cx = c - base.cv * k, cy = c - base.cu * k;
+      const rot = dragRotateRel({ ...base, dyaw: 0 }, x0 - cx, y0 - cy, px - cx, py - cy);
+      return { ...base, dyaw: base.dyaw + rot.dyaw };
+    }
+    const rot = dragYawByX({ ...base, dyaw: 0 }, dx);
+    return { ...base, dyaw: base.dyaw + rot.dyaw };
+  }
+  if (hit.mode === 'move') return dragMove(view, base, dx, dy, k);
+  if (view === 'top') {
+    const cs = Math.cos(base.dyaw), sn = Math.sin(base.dyaw);
+    const ldx = dx * cs - dy * sn, ldy = dx * sn + dy * cs;
+    const zero: LocalBox = { ...base, cu: 0, cv: 0, cw: 0, dyaw: 0 };
+    const nb = hit.mode === 'edge'
+      ? dragEdge('top', zero, hit.axis, hit.sign, ldx, ldy, k)
+      : hit.mode === 'corner'
+        ? dragCorner('top', zero, hit.h, hit.v, ldx, ldy, k)
+        : zero;
+    return {
+      ...base,
+      cu: base.cu + nb.cu * cs - nb.cv * sn,
+      cv: base.cv + nb.cu * sn + nb.cv * cs,
+      sx: nb.sx,
+      sy: nb.sy,
+    };
+  }
+  // view Bên / Trước: trục đứng là 'w' (đổi sz và cw), trục ngang đổi cạnh tương ứng theo hướng của box phụ
+  const applySideEdge = (b: LocalBox, axis: Axis, sign: 1 | -1): LocalBox => {
+    if (axis === 'w') return dragEdge(view, b, 'w', sign, dx, dy, k);
+    const cs = Math.abs(Math.cos(b.dyaw)), sn = Math.abs(Math.sin(b.dyaw));
+    const sizeKey = (view === 'side' ? cs >= sn : sn > cs) ? 'sx' : 'sy';
+    const delta = axisDelta(view, axis, dx, dy, k);
+    const nextSize = Math.max(MIN_SIZE, b[sizeKey] + sign * delta);
+    const r = { ...b, [sizeKey]: nextSize };
+    r[CENTER[axis]] += (sign * (nextSize - b[sizeKey])) / 2;
+    return r;
+  };
+  if (hit.mode === 'edge') return applySideEdge(base, hit.axis, hit.sign);
+  if (hit.mode === 'corner') return applySideEdge(applySideEdge(base, hit.h[0], hit.h[1]), hit.v[0], hit.v[1]);
+  return base;
 }
 
 /** Đặt/ghi đè keyframe tại `frame` với cuboid mới; mọi chỉnh sửa đều thành keyframe. Không đổi ID track. */

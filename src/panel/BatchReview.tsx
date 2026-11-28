@@ -5,13 +5,13 @@ import { onViewport, viewport } from './bridge';
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { azimuthDeg, type Cuboid } from '../shared/cuboid';
 import {
-  applyLocalBox, viewFrame, dragCorner, dragEdge, dragMove, dragRotateRel, dragTilt, dragYawByX, hitTest, identityBox, localBoxOf, screenRect, type Hit, type LocalBox,
+  applyLocalBox, viewFrame, dragCorner, dragEdge, dragMove, dragOther, dragRotateRel, dragTilt, dragYawByX, hitTest, hitTestOther, identityBox, localBoxOf, type Hit, type LocalBox,
 } from '../shared/edit';
 import { referenceCuboid, stateAt, type FrameState } from '../shared/interp';
 import { upsertKeyframe as upsertKf } from '../shared/edit';
 import {
-  removeInnerKeyframes, restoreFrom, setOutsideFrom, setOutsideRange, toggleKeyframe,
-  type TrackChange,
+  alignCuboidBottomZ, evalAlignBottomZPoints, removeInnerKeyframes, restoreFrom, rotateKeyframes180, setOutsideFrom, setOutsideRange, toggleKeyframe,
+  type AlignZMode, type AlignZPointCheck, type TrackChange,
 } from '../shared/keyframes';
 import type { PointCloud } from '../shared/pcd';
 import { type ObjectRow, pageCount, pageFrames, pageOf } from '../shared/table';
@@ -40,8 +40,9 @@ import { thresholdStore, useThresholdVersion } from './thresholdStore';
 import { sym, useSymbols } from './symbolStore';
 import { findLateStart, findLongOutsideGaps, SPLIT_OUTSIDE_FRAMES, type OutsideGap } from '../shared/splitId';
 import { useColors } from './colorStore';
+import { clientIdOf } from './cvatIds';
 import { adviseGround, type GroundAdvice } from '../shared/groundSuggest';
-import { confirmSnap, DEFAULT_GROUND, egoGround, enforceConsistency, GROUND_KINDS, groundSnap, groundSnapBy, pwGroundPlane, type ConsistencyItem, tiltFromPlane, type GroundKind, type GroundResult, type GroundSector } from '../shared/ground';
+import { confirmSnap, DEFAULT_GROUND, egoGround, enforceConsistency, findNearbyBoxes, GROUND_KINDS, groundSnap, groundSnapBy, NEARBY_MAX_DIST, NEARBY_Z_TOL, nearbyGround, pwGroundPlane, scanAllNearbyZ, type ConsistencyItem, tiltFromPlane, type GroundKind, type GroundResult, type GroundSector, type NearbyBox } from '../shared/ground';
 import { DEFAULT_REFLECT, mirrorBox, mirroredPoints, pointsBelow, reflectionPlane, refPlane, type PlaneSource, type RefMode, type RefState } from '../shared/reflect';
 import { refStore, useRefState } from './refStore';
 import { motionJump, type MotionWarning } from '../shared/motion';
@@ -79,8 +80,8 @@ setPoolSource((g) => pointClouds.peek(g)); // gộp điểm mặt đất của f
 
 // --- tùy chọn hiển thị, nhớ theo từng người dùng (chỉ là tiện ích, không quan trọng nếu mất) ---
 // ptAlpha: độ đậm 0.1–1; ptSize: hệ số cỡ điểm (màu point nay ở tab Màu sắc).
-interface Prefs { auto: boolean; size: number; slabMargin: number; perWin: number; keyOnly: boolean; tilt: boolean; gap: number; suggest: boolean; gkind: GroundKind; gshowAll: boolean; gadvise: boolean; ptAlpha: number; ptSize: number }
-const PREFS_DEFAULT: Prefs = { auto: true, size: 200, slabMargin: 0.5, perWin: 6, keyOnly: false, tilt: true, gap: 28, suggest: true, gkind: 'measured', gshowAll: false, gadvise: true, ptAlpha: 1, ptSize: 1 };
+interface Prefs { auto: boolean; size: number; slabMargin: number; perWin: number; keyOnly: boolean; tilt: boolean; hideHigh: boolean; gap: number; suggest: boolean; gkind: GroundKind; gshowAll: boolean; gadvise: boolean; gnearby: boolean; ptAlpha: number; ptSize: number }
+const PREFS_DEFAULT: Prefs = { auto: true, size: 200, slabMargin: 0.5, perWin: 6, keyOnly: false, tilt: true, hideHigh: false, gap: 28, suggest: true, gkind: 'measured', gshowAll: false, gadvise: true, gnearby: true, ptAlpha: 1, ptSize: 1 };
 // Bản cũ lưu 3 công tắc ground / egoPlane / pwShow: chuyển thành một nguồn (ưu tiên đo riêng).
 const legacyKind = (p: { ground?: boolean; egoPlane?: boolean; pwShow?: boolean }): GroundKind => (p.ground === false ? (p.egoPlane ? 'ego' : p.pwShow ? 'pw' : 'measured') : 'measured');
 const loadPrefs = (): Prefs => {
@@ -89,7 +90,7 @@ const loadPrefs = (): Prefs => {
     const num = (v: unknown, d: number, lo: number, hi: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d);
     return {
       auto: p.auto ?? true, size: num(p.size, 200, CELL_MIN, CELL_MAX), slabMargin: num(p.slabMargin, 0.5, 0, 3),
-      perWin: Math.round(num(p.perWin, 6, 2, 30)), keyOnly: p.keyOnly === true, tilt: p.tilt !== false, gap: Math.round(num(p.gap, 28, 4, 80)), suggest: p.suggest !== false, gkind: GROUND_KINDS.includes(p.gkind as GroundKind) ? (p.gkind as GroundKind) : legacyKind(p as { ground?: boolean; egoPlane?: boolean; pwShow?: boolean }), gshowAll: p.gshowAll === true, gadvise: p.gadvise !== false,
+      perWin: Math.round(num(p.perWin, 6, 2, 30)), keyOnly: p.keyOnly === true, tilt: p.tilt !== false, hideHigh: p.hideHigh === true, gap: Math.round(num(p.gap, 28, 4, 80)), suggest: p.suggest !== false, gkind: GROUND_KINDS.includes(p.gkind as GroundKind) ? (p.gkind as GroundKind) : legacyKind(p as { ground?: boolean; egoPlane?: boolean; pwShow?: boolean }), gshowAll: p.gshowAll === true, gadvise: p.gadvise !== false, gnearby: p.gnearby !== false,
       ptAlpha: num(p.ptAlpha, 1, 0.1, 1), ptSize: num(p.ptSize, 1, 0.5, 4),
     };
   } catch { return { ...PREFS_DEFAULT }; }
@@ -117,8 +118,9 @@ const GROUND_LABEL: Record<GroundKind, { short: string; full: string; tip: strin
   measured: { short: 'local', full: 'local (đo riêng)', tip: `Đo mặt đường riêng cho object ở đúng frame này (lớp thấp nhất có mật độ ở 8 cung quanh box + lớp tiếp xúc dưới gầm), không dự đoán từ frame khác. Báo ⏬ khi đáy cao hơn mặt đường quá ${cm(DEFAULT_GROUND.floatTol)} cm hoặc thấp hơn quá ${cm(DEFAULT_GROUND.sinkTol)} cm và vượt độ bất định của phép đo.` },
   ego: { short: 'ego', full: 'ego (z = 0)', tip: 'Mặt phẳng Oxy của ego (z = 0, mặt đường dưới xe): vạch vàng chấm ở view Bên / Trước, theo z của box ở frame này. Snap / lock (nếu chọn nguồn này) đặt đáy box lên z = 0.' },
   pw: { short: 'patchwork++', full: 'patchwork++', tip: 'Mặt đường fit từ các điểm Patchwork++ gán là mặt đất quanh box (vạch tím nét đứt ở view Bên / Trước). Snap / lock đặt đáy box lên mặt này; frame thiếu điểm mặt đất quanh box thì không có vạch.' },
+  nearby: { short: 'box quanh', full: 'box quanh (đáy các box xung quanh)', tip: `Mặt đường ước lượng từ cao độ đáy (z − sz/2) của các box xung quanh gần nhất (trong bán kính ${NEARBY_MAX_DIST} m, ưu tiên box ở gần). Dùng khi điểm mặt đường dưới object thưa / bị che.` },
 };
-const GROUND_OPT: Record<GroundKind, string> = { measured: 'local', ego: 'ego', pw: 'patchwork++' };
+const GROUND_OPT: Record<GroundKind, string> = { measured: 'local', ego: 'ego', pw: 'patchwork++', nearby: 'box quanh' };
 /** Chọn ĐÚNG 1 nguồn mặt đường (Ground snap / lock dùng nguồn này). */
 function GroundPick({ kind, onChange, label, title }: { kind: GroundKind; onChange: (k: GroundKind) => void; label?: string; title?: string }) {
   return (
@@ -151,9 +153,10 @@ const loadFrameSel = (key: string): Record<number, GroundKind> => {
 
 interface DragState { hit: NonNullable<Hit>; x0: number; y0: number; base: LocalBox; moved: boolean }
 
-function Cell({ frame, view, size, loc, st, half, box, misfit, ghost, ground, groundMarks, contactW, egoPlane, mark, scene, overlays, tiltOn, autoSnap, lockKind, onPreview, onCommit, onZoom, pan, onPan, reflect, pwPlane, ovCount, onPreviewOther, onCommitOther }: {
-  ovCount: number; // overlays[0 … ovCount − 1] là box của object khác đang chồng lấn (kéo được); phần còn lại (box gương ref) không kéo
-  onPreviewOther: (i: number, b: LocalBox | null) => void; onCommitOther: (i: number, delta: [number, number, number]) => void; // dời box chồng lấn: xem trước / ghi (độ dời tâm theo hệ của khung nhìn)
+function Cell({ frame, view, size, loc, st, half, box, misfit, ghost, ground, groundMarks, contactW, egoPlane, mark, scene, overlays, tiltOn, autoSnap, lockKind, onPreview, onCommit, onZoom, pan, onPan, reflect, pwPlane, nearbyBoxes, nearbyGroundW, ovCount, onPreviewOther, onCommitOther }: {
+  nearbyBoxes: readonly NearbyBox[]; nearbyGroundW: number | null;
+  ovCount: number; // overlays[0 … ovCount − 1] là box xung quanh 5 m / chồng lấn (kéo dời, đổi cỡ cạnh/góc, xoay được); phần còn lại (box gương ref) không kéo
+  onPreviewOther: (i: number, b: LocalBox | null) => void; onCommitOther: (i: number, b: LocalBox) => void; // sửa box xung quanh 5 m: xem trước / ghi
   pwPlane: EgoPlane | null; // mặt đường Patchwork++ gợi ý (tím) trong hệ của khung nhìn
   lockKind: GroundKind | null; // nguồn mặt đường của lock (frame chọn đúng 1 nguồn); null: không lock
   reflect: { pts: Local | null; plane: number } | null; // ref mode (chỉ ở tab Ref)
@@ -169,7 +172,7 @@ function Cell({ frame, view, size, loc, st, half, box, misfit, ghost, ground, gr
   const ref = useRef<HTMLCanvasElement>(null);
   const drag = useRef<DragState | null>(null);
   const panDrag = useRef<{ x0: number; y0: number; base: Pan } | null>(null);
-  const ovDrag = useRef<{ i: number; base: LocalBox; x0: number; y0: number; last: LocalBox; moved: boolean } | null>(null);
+  const ovDrag = useRef<{ i: number; hit: NonNullable<Hit>; base: LocalBox; x0: number; y0: number; last: LocalBox; moved: boolean } | null>(null);
   const k = size / (2 * half);
   const [ox, oy] = panOffset(view, pan, k);
   const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -178,8 +181,8 @@ function Cell({ frame, view, size, loc, st, half, box, misfit, ghost, ground, gr
     const ctx = ref.current?.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawView(ctx, size, view, loc, box, half, st.status, !!drag.current, misfit, ghost, ground, mark, scene, overlays, st.cuboid, groundMarks, contactW, pan, egoPlane, reflect, pwPlane);
-  }, [view, size, dpr, loc, st.status, st.cuboid, half, box, misfit, ghost, ground, groundMarks, contactW, egoPlane, mark, scene, overlays, pan, reflect, pwPlane, colorsNow]);
+    drawView(ctx, size, view, loc, box, half, st.status, !!drag.current, misfit, ghost, ground, mark, scene, overlays, st.cuboid, groundMarks, contactW, pan, egoPlane, reflect, pwPlane, nearbyBoxes, nearbyGroundW, tiltOn);
+  }, [view, size, dpr, loc, st.status, st.cuboid, half, box, misfit, ghost, ground, groundMarks, contactW, egoPlane, mark, scene, overlays, pan, reflect, pwPlane, nearbyBoxes, nearbyGroundW, tiltOn, colorsNow]);
 
   // Cuộn chuột trên ô = phóng to/thu nhỏ mọi frame (listener gốc để chặn cuộn trang).
   const zoomRef = useRef(onZoom);
@@ -198,16 +201,13 @@ function Cell({ frame, view, size, loc, st, half, box, misfit, ghost, ground, gr
     return [e.clientX - r.left - ox, e.clientY - r.top - oy] as const;
   };
 
-  /** Box chồng lấn dưới con trỏ (vùng bao của hình chiếu, kể cả khi box bị xoay so với box đang xét): chỉ dời, không đổi cỡ / xoay. -1 nếu không có. */
-  const ovAt = (px: number, py: number): number => {
+  /** Hit-test các box xung quanh 5 m / chồng lấn dưới con trỏ: hỗ trợ dời, kéo cạnh / góc đổi cỡ, và kéo tay nắm (hoặc giữ Alt) để xoay. */
+  const ovHitAt = (px: number, py: number): { i: number; hit: NonNullable<Hit> } | null => {
     for (let i = Math.min(ovCount, overlays.length) - 1; i >= 0; i--) {
-      const o = overlays[i]!;
-      const cs = Math.abs(Math.cos(o.dyaw)), sn = Math.abs(Math.sin(o.dyaw));
-      const sx = o.sx * cs + o.sy * sn, sy = o.sx * sn + o.sy * cs; // cỡ vùng bao theo trục u, v
-      const r = screenRect(view, { ...o, dyaw: 0, sx, sy }, size, half);
-      if (px >= r.left - 4 && px <= r.right + 4 && py >= r.top - 4 && py <= r.bottom + 4) return i;
+      const h = hitTestOther(view, overlays[i]!, px, py, size, half);
+      if (h) return { i, hit: h };
     }
-    return -1;
+    return null;
   };
 
   const down = (e: React.PointerEvent) => {
@@ -223,16 +223,17 @@ function Cell({ frame, view, size, loc, st, half, box, misfit, ghost, ground, gr
     const [px, py] = pos(e);
     const base = identityBox(st.cuboid);
     // Giữ Alt: kéo ở bất kỳ đâu trong ô = xoay thay vì di chuyển (cạnh vẫn đổi kích thước).
-    let hit = hitTest(view, base, px, py, size, half);
-    // Box chồng lấn: kéo ở phần chỉ thuộc box đó (ngoài box đang xét), hoặc giữ Shift để kéo nó ngay cả ở vùng chồng lên box đang xét.
-    const oi = e.altKey ? -1 : ovAt(px, py);
-    if (oi >= 0 && (e.shiftKey || !hit)) {
+    let hit = hitTest(view, base, px, py, size, half, 4, tiltOn);
+    // Box xung quanh 5 m / chồng lấn: sửa trực tiếp khi bấm vào phần ngoài box đang xét, hoặc giữ Shift khi vùng bấm chồng lên box đang xét.
+    const oh = ovHitAt(px, py);
+    if (oh && (e.shiftKey || !hit)) {
       ref.current!.setPointerCapture(e.pointerId);
-      ovDrag.current = { i: oi, base: overlays[oi]!, x0: px, y0: py, last: overlays[oi]!, moved: false };
+      const ovBase = overlays[oh.i]!;
+      ovDrag.current = { i: oh.i, hit: oh.hit, base: ovBase, x0: px, y0: py, last: ovBase, moved: false };
       return;
     }
     if (e.altKey && (!hit || hit.mode === 'move')) hit = { mode: 'move' };
-    if (!hit || (hit.mode === 'rotate' && view !== 'top')) return;
+    if (!hit) return;
     ref.current!.setPointerCapture(e.pointerId);
     drag.current = { hit, x0: px, y0: py, base, moved: false };
   };
@@ -245,15 +246,16 @@ function Cell({ frame, view, size, loc, st, half, box, misfit, ghost, ground, gr
     if (od) {
       const dx = px - od.x0, dy = py - od.y0;
       if (Math.hypot(dx, dy) > 1) od.moved = true;
-      od.last = dragMove(view, od.base, dx, dy, k);
+      od.last = dragOther(view, od.base, od.hit, od.x0, od.y0, px, py, size, half, e.altKey);
       onPreviewOther(od.i, od.last);
       return;
     }
     const d = drag.current;
     if (!d) {
       if (ref.current && st.cuboid) {
-        const h = hitTest(view, identityBox(st.cuboid), px, py, size, half);
-        ref.current.style.cursor = !e.altKey && !h && ovAt(px, py) >= 0 ? 'move' : cursorFor(view, h, e.altKey);
+        const h = hitTest(view, identityBox(st.cuboid), px, py, size, half, 4, tiltOn);
+        const oh = (!h || e.shiftKey) ? ovHitAt(px, py) : null;
+        ref.current.style.cursor = oh ? cursorFor(view, oh.hit, e.altKey) : cursorFor(view, h, e.altKey);
       }
       return;
     }
@@ -283,7 +285,7 @@ function Cell({ frame, view, size, loc, st, half, box, misfit, ghost, ground, gr
     const od = ovDrag.current;
     if (od) {
       ovDrag.current = null;
-      if (od.moved) onCommitOther(od.i, [od.last.cu - od.base.cu, od.last.cv - od.base.cv, od.last.cw - od.base.cw]);
+      if (od.moved) onCommitOther(od.i, od.last);
       onPreviewOther(od.i, null);
       return;
     }
@@ -292,12 +294,18 @@ function Cell({ frame, view, size, loc, st, half, box, misfit, ghost, ground, gr
     if (!d || !st.cuboid) return;
     if (d.moved && box) {
       let b = box;
-      // Tự bám mặt đất: sau khi dời / đổi cỡ, đặt lại độ cao để đáy chạm mặt đường tại vị trí mới.
+      // Tự bám mặt đất: sau khi dời / đổi cỡ, đặt lại độ cao để đáy chạm mặt đường tại vị trí mới (ưu tiên mặt đường trước, nếu không đo được thì dùng box xung quanh).
       const geometryChanged = b.cu !== 0 || b.cv !== 0 || b.cw !== 0 || b.sx !== st.cuboid.sx || b.sy !== st.cuboid.sy || b.sz !== st.cuboid.sz;
-      if (autoSnap && lockKind && loc && geometryChanged && !frame) {
+      if (autoSnap && lockKind && geometryChanged && !frame) {
         const at = { cu: b.cu, cv: b.cv, cw: b.cw, range: Math.hypot(st.cuboid.x, st.cuboid.y) };
-        const g = groundSnapBy(lockKind, loc, b.sx, b.sy, b.sz, at, st.cuboid.z);
-        if (g && g.confident && (lockKind !== 'measured' || confirmSnap(loc, b.sx, b.sy, b.sz, at, g))) b = { ...b, cw: b.cw + g.dz }; // đo riêng: đo lại tại chỗ mới phải ra cùng mặt đường
+        const emptyLoc = { u: new Float32Array(0), v: new Float32Array(0), w: new Float32Array(0), n: 0 };
+        let g = (lockKind === 'nearby' || lockKind === 'ego' || loc) ? groundSnapBy(lockKind, loc ?? emptyLoc, b.sx, b.sy, b.sz, at, st.cuboid.z, DEFAULT_GROUND, nearbyBoxes) : null;
+        let ok = !!g && g.confident && (lockKind !== 'measured' || (!!loc && confirmSnap(loc, b.sx, b.sy, b.sz, at, g)));
+        if (!ok && lockKind === 'measured' && nearbyBoxes.length > 0) {
+          g = nearbyGround(nearbyBoxes, st.cuboid.z, b.sz, at);
+          ok = !!g && g.confident;
+        }
+        if (ok && g) b = { ...b, cw: b.cw + g.dz };
       }
       if (frame) { const [cu, cv, cw] = apply(transpose(frame), [b.cu, b.cv, b.cw]); b = { ...b, cu, cv, cw }; } // về hệ yaw
       onCommit(applyLocalBox(st.cuboid, b));
@@ -342,10 +350,16 @@ const CHIP: React.CSSProperties = { display: 'inline-flex', alignItems: 'center'
 const CHIP_BTN: React.CSSProperties = { padding: '0 3px', lineHeight: 1, height: 14, fontSize: 10 };
 interface FileFlag { kind: IssueKind; state: FlagState; msg?: string; det: boolean }
 const NO_FLAGS: FileFlag[] = [];
+const NO_NEARBY: NearbyBox[] = [];
 
-function Column({ kind, onKind, showAll, advise, onAdvice, pwShow = false, groundOv, groundOn, egoOn, suggestOn, f, size, st, refCub, half, locHalf, selected, edited, warn, fixed, ignored, autoSnap, onSnap, onGround, motion, motionIgnored, onIgnoreMotion, onIgnore, onFit, onSuggest, onAccept, onSelect, onLoaded, onCommit, onZoom, onToggleKf, onToggleOutside, onHover, scene, overlap, overlayCubs, overlayNums, onCommitOther, ignoredOverlap, onRestoreOverlap, onIgnoreOverlap, onOpenObject, qcOn, qcNote, onQcNote, tiltOn, issues, issueIgnored, onIgnoreIssue, fileFlags, onMarkFlag, onFocusFrame, pan, onPan, refl = null, onBelow, onRefPlane, horizontal = false }: {
+function Column({ curNum = 1, kind, onKind, showAll, advise, onAdvice, pwShow = false, nearbyBoxes = NO_NEARBY, nearbyShow = true, groundOv, groundOn, egoOn, suggestOn, f, size, st, refCub, half, locHalf, selected, edited, warn, fixed, ignored, autoSnap, onSnap, onGround, motion, motionIgnored, onIgnoreMotion, onIgnore, onFit, onSuggest, onAccept, onSelect, onLoaded, onCommit, onZoom, onToggleKf, onToggleOutside, onHover, scene, maxZ = null, overlap, overlayCubs, overlayNums, onCommitOther, onAlignFrame, ignoredOverlap, onRestoreOverlap, onIgnoreOverlap, onOpenObject, qcOn, qcNote, onQcNote, tiltOn, issues, issueIgnored, onIgnoreIssue, fileFlags, onMarkFlag, onFocusFrame, pan, onPan, refl = null, onBelow, onRefPlane, horizontal = false }: {
+  maxZ?: number | null; // ẩn điểm có z thế giới > maxZ (m); null = không lọc
+  onAlignFrame?: (baseNum: number, targets: number[], frame: number, mode: AlignZMode) => void; // căn =z tại frame f qua alignMultiBottomZ (đồng bộ H cao nhất cho vehicle)
+  curNum?: number; // số thứ tự của object đang mở
   horizontal?: boolean; // tab Ref: 3 view Trên | Bên | Trước xếp ngang
   pwShow?: boolean; // hiện mặt đường Patchwork++ gợi ý (vạch tím) ở view Bên / Trước
+  nearbyBoxes?: NearbyBox[]; // các box xung quanh gần nhất ở frame này (để hiện z và vẽ vạch cao độ đáy)
+  nearbyShow?: boolean; // hiện vạch cao độ đáy các box xung quanh ở view Bên / Trước (vạch mặt đường luôn ưu tiên nổi trên cùng)
   kind: GroundKind; onKind: (f: number, k: GroundKind) => void; // nguồn mặt đường của RIÊNG frame này (đổi ở frame khác không đụng tới)
   showAll: boolean; // hiện cả 3 mặt đường để so sánh (snap / lock vẫn chỉ dùng nguồn đã chọn)
   advise: boolean; onAdvice: (f: number, a: GroundAdvice | null) => void; // hệ thống gợi ý chọn mặt đường
@@ -396,6 +410,10 @@ function Column({ kind, onKind, showAll, advise, onAdvice, pwShow = false, groun
   }), [f]);
   // Lọc điểm một lần ở phạm vi lớn nhất (thu nhỏ tối đa) để phóng to/thu nhỏ không phải lọc lại.
   const loc = useMemo(() => (pc && refCub ? localize(pc, refCub, locHalf, f, DEFAULT_GROUND.pw >= 4 || pwShow || advise) : null), [pc, refCub, locHalf, f, pwShow, advise]);
+  const cellScene = useMemo<Scene>(
+    () => (maxZ !== null && refCub ? { ...scene, wMax: maxZ - refCub.z } : scene),
+    [scene, maxZ, refCub?.z],
+  );
   // Khung nhìn căn theo box: box nghiêng thì điểm, box gợi ý, vật khác... đều quay sang khung riêng của box để mọi view thấy box thẳng.
   const M = useMemo(() => (st.cuboid ? viewFrame(st.cuboid) : null), [st.cuboid]);
   const locView = useMemo(() => (loc && M ? rotateLocal(loc, M) : loc), [loc, M]);
@@ -440,23 +458,37 @@ function Column({ kind, onKind, showAll, advise, onAdvice, pwShow = false, groun
   useEffect(() => { onFit(f, bad); }, [f, bad]);
   // Ground snap: ước lượng mặt đường dưới chân box.
   const snap = groundOn ? groundOv : null;
+  const nearbyRes = useMemo<GroundResult | null>(
+    () => (st.cuboid ? nearbyGround(nearbyBoxes, st.cuboid.z, st.cuboid.sz) : null),
+    [nearbyBoxes, st.cuboid?.z, st.cuboid?.sz],
+  );
+  const measuredNow = useMemo<GroundResult | null>(() => {
+    if (groundOv) return groundOv;
+    if (!loc || !st.cuboid) return null;
+    return groundSnapBy('measured', loc, st.cuboid.sx, st.cuboid.sy, st.cuboid.sz, { cu: 0, cv: 0, cw: 0, range: Math.hypot(st.cuboid.x, st.cuboid.y) }, st.cuboid.z);
+  }, [groundOv, loc, st.cuboid]);
+  const pwNow = useMemo<GroundResult | null>(() => {
+    if (!loc || !st.cuboid || !(pwShow || advise || kind === 'pw')) return null;
+    return groundSnapBy('pw', loc, st.cuboid.sx, st.cuboid.sy, st.cuboid.sz, { cu: 0, cv: 0, cw: 0, range: Math.hypot(st.cuboid.x, st.cuboid.y) }, st.cuboid.z);
+  }, [loc, st.cuboid, pwShow, advise, kind]);
   // Snap / lock dùng đúng nguồn mặt đường đã chọn ở frame này.
   const lockKind: GroundKind | null = kind;
   const snapSel = useMemo<GroundResult | null>(() => {
     const c = st.cuboid;
     if (!lockKind || !c) return null;
-    if (lockKind === 'measured') return groundOv;
+    if (lockKind === 'measured') return measuredNow;
+    if (lockKind === 'nearby') return nearbyRes;
     if (lockKind === 'ego') return egoGround(c.z, c.sz);
-    return loc ? groundSnapBy('pw', loc, c.sx, c.sy, c.sz, { cu: 0, cv: 0, cw: 0, range: Math.hypot(c.x, c.y) }, c.z) : null;
-  }, [lockKind, groundOv, loc, st.cuboid]);
+    return pwNow;
+  }, [lockKind, measuredNow, nearbyRes, pwNow, st.cuboid]);
   useEffect(() => { onSnap(f, snapSel); }, [f, snapSel]);
-  // Gợi ý nguồn mặt đường: tính cả 3 nguồn cho frame này rồi chọn theo thứ tự đo riêng → Patchwork++ → ego z=0 (groundSuggest.ts).
+  // Gợi ý nguồn mặt đường: tính cả 4 nguồn cho frame này rồi chọn theo thứ tự ưu tiên mặt đường trước: đo riêng → Patchwork++ → box quanh → ego z=0.
   const advice = useMemo<GroundAdvice | null>(() => {
     const c = st.cuboid;
-    if (!advise || !loc || !c) return null;
-    const at = { cu: 0, cv: 0, cw: 0, range: Math.hypot(c.x, c.y) };
-    return adviseGround({ measured: groundSnapBy('measured', loc, c.sx, c.sy, c.sz, at, c.z), pw: groundSnapBy('pw', loc, c.sx, c.sy, c.sz, at, c.z), ego: egoGround(c.z, c.sz) }, DEFAULT_GROUND.pwAgree);
-  }, [advise, loc, st.cuboid]);
+    if (!advise || !c) return null;
+    if (!loc && !nearbyRes) return null;
+    return adviseGround({ measured: measuredNow, pw: pwNow, nearby: nearbyRes, ego: egoGround(c.z, c.sz) }, DEFAULT_GROUND.pwAgree);
+  }, [advise, loc, measuredNow, pwNow, nearbyRes, st.cuboid]);
   useEffect(() => { onAdvice(f, advice); }, [f, advice]);
   // Cảnh báo vật đi xa bất thường: dấu × cam ở vị trí dự đoán từ chuyển động các frame trước.
   const shownMotion = motion && !motionIgnored ? motion : null;
@@ -490,19 +522,46 @@ function Column({ kind, onKind, showAll, advise, onAdvice, pwShow = false, groun
   const below = useMemo(() => (onBelow && !refl && ptsView && st.cuboid ? pointsBelow(ptsView, identityBox(st.cuboid), roadW, egoW) : 0), [!!onBelow, refl, ptsView, st.cuboid, roadW, egoW, thrVer]);
   useEffect(() => { onBelow?.(f, below); }, [f, below]);
   useEffect(() => { onRefPlane?.(f, plane && box ? plane.w - (box.cw - box.sz / 2) : null); }, [f, plane?.w, box?.cw, box?.sz]);
-  const [ovPrev, setOvPrev] = useState<{ i: number; box: LocalBox } | null>(null); // box chồng lấn đang được kéo (xem trước ở cả 3 view)
+  const [ovPrev, setOvPrev] = useState<{ i: number; box: LocalBox } | null>(null); // box xung quanh 5 m / chồng lấn đang được kéo sửa (xem trước ở cả 3 view)
+  const [editNearNum, setEditNearNum] = useState<number | null>(null); // box xung quanh 5 m đang mở thanh chỉnh nhanh z ở đầu cột (0 = mở bảng tích chọn =z nhiều box)
+  const [basePickNum, setBasePickNum] = useState<number>(curNum); // ID được chọn làm gốc khi căn =z nhiều box ở cột frame này
+  const [checkedNear, setCheckedNear] = useState<Set<number>>(() => new Set()); // các ID được tích ☑ để căn =z theo gốc ở cột frame này
+  useEffect(() => { setBasePickNum(curNum); setEditNearNum(null); setCheckedNear(new Set()); }, [curNum, f]);
+  const ovSet = useMemo(() => new Set(overlap.map((o) => o.other)), [overlap]);
   const overlays = useMemo(() => {
-    const o = refCub ? overlayCubs.map((x) => boxV(localBoxOf(refCub, x))) : [];
-    if (ovPrev && o[ovPrev.i]) o[ovPrev.i] = { ...ovPrev.box, color: o[ovPrev.i]!.color };
+    const o = refCub
+      ? overlayCubs.map((x, idx) => {
+        const n = overlayNums[idx];
+        const baseLb = boxV(localBoxOf(refCub, x));
+        const curLb = ovPrev && ovPrev.i === idx ? ovPrev.box : baseLb;
+        const [ , , dw] = M ? apply(transpose(M), [curLb.cu, curLb.cv, curLb.cw]) : [curLb.cu, curLb.cv, curLb.cw];
+        const botZ = refCub.z + dw - curLb.sz / 2;
+        const isOv = n !== undefined && ovSet.has(n);
+        return {
+          ...curLb,
+          color: isOv ? '#ff8c00' : '#38bdf8',
+          label: n !== undefined ? `#${n} z=${botZ.toFixed(2)}` : undefined,
+        };
+      })
+      : [];
     return plane && box ? [...o, { ...mirrorBox(box, plane.w), color: REF_COLOR }] : o;
-  }, [refCub, overlayCubs, M, ovPrev, plane?.w, plane ? box : null]);
-  /** Ghi vị trí mới của box chồng lấn: dời tâm theo độ dời trong hệ khung nhìn (đã quy về hệ yaw của box đang xét), giữ nguyên cỡ / góc của nó. */
-  const commitOther = (i: number, delta: [number, number, number]) => {
+  }, [refCub, overlayCubs, overlayNums, ovSet, M, ovPrev, plane?.w, plane ? box : null]);
+  /** Ghi vị trí / kích thước / hướng mới của box xung quanh 5 m (hoặc box chồng lấn) sau khi kéo sửa trên bất kỳ view nào. */
+  const commitOther = (i: number, next: LocalBox) => {
     const other = overlayCubs[i], num = overlayNums[i];
     if (!refCub || !other || num === undefined) return;
-    const [du, dv, dw] = M ? apply(transpose(M), delta) : delta;
+    const [cu, cv, cw] = M ? apply(transpose(M), [next.cu, next.cv, next.cw]) : [next.cu, next.cv, next.cw];
     const cos = Math.cos(refCub.yaw), sin = Math.sin(refCub.yaw);
-    onCommitOther(num, f, { ...other, x: other.x + du * cos - dv * sin, y: other.y + du * sin + dv * cos, z: other.z + dw });
+    onCommitOther(num, f, {
+      ...other,
+      x: refCub.x + cu * cos - cv * sin,
+      y: refCub.y + cu * sin + cv * cos,
+      z: refCub.z + cw,
+      yaw: refCub.yaw + next.dyaw,
+      sx: next.sx,
+      sy: next.sy,
+      sz: next.sz,
+    });
   }; // ref tắt: không phụ thuộc box (box tạo mới mỗi lần vẽ)
   const color = statusColor(st.status);
   return (
@@ -543,8 +602,255 @@ function Column({ kind, onKind, showAll, advise, onAdvice, pwShow = false, groun
         title={box ? `Dài × rộng × cao của box ở frame ${f} (m)` : undefined}
       >
         <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{box ? <>L×W×H <b>{box.sx.toFixed(2)} × {box.sy.toFixed(2)} × {box.sz.toFixed(2)}</b> m</> : ''}</span>
-        {!horizontal && <GroundPick kind={kind} onChange={(k) => onKind(f, k)} title={`Mặt đường của RIÊNG frame ${f} (đổi ở frame khác không ảnh hưởng frame này). Ground snap / lock dùng mặt đường này.`} />}
       </div>
+      {/* Cao độ z của box hiện tại và các box xung quanh trong bán kính 5 m (bấm để chỉnh tay z hoặc kéo trực tiếp trên 3 view): cao cố định 16px. */}
+      {(() => {
+        const c = st.cuboid;
+        const curBotZ = c && box ? c.z + box.cw - box.sz / 2 : null;
+        const curCtrZ = c && box ? c.z + box.cw : null;
+        const fmtDiff = (zVal: number) => (curBotZ === null ? '' : `${zVal - curBotZ >= 0 ? '+' : '−'}${Math.round(Math.abs(zVal - curBotZ) * 100)} cm`);
+        const liveNearby = nearbyBoxes.map((b) => {
+          const ovIdx = overlayNums.indexOf(b.num);
+          if (ovIdx >= 0 && ovPrev && ovPrev.i === ovIdx && refCub) {
+            const [, , dw] = M ? apply(transpose(M), [ovPrev.box.cu, ovPrev.box.cv, ovPrev.box.cw]) : [ovPrev.box.cu, ovPrev.box.cv, ovPrev.box.cw];
+            const z = refCub.z + dw;
+            return { ...b, z, sz: ovPrev.box.sz, bottomZ: z - ovPrev.box.sz / 2 };
+          }
+          return b;
+        });
+        const activeNear = editNearNum !== null && editNearNum > 0 ? liveNearby.find((b) => b.num === editNearNum) ?? null : null;
+        const activeCub = activeNear ? overlayCubs[overlayNums.indexOf(activeNear.num)] ?? null : null;
+        const nudgeOtherZ = (dz: number) => {
+          if (!activeNear || !activeCub) return;
+          onCommitOther(activeNear.num, f, { ...activeCub, z: activeCub.z + dz });
+        };
+        /** Căn cho ĐÁY (z − sz/2) của các box đích (`targets`: mảng số thứ tự object, gồm cả curNum hoặc các box quanh 5m) bằng đúng đáy của `baseNum` ở frame này. */
+        const alignGroupAtFrame = (baseNum: number, targets: number[], mode: AlignZMode = 'move') => {
+          const valid = targets.filter((t) => t !== baseNum);
+          if (!valid.length) return;
+          if (onAlignFrame) { onAlignFrame(baseNum, valid, f, mode); return; }
+          if (!c || curBotZ === null) return;
+          const baseBottom = baseNum === curNum
+            ? curBotZ
+            : liveNearby.find((b) => b.num === baseNum)?.bottomZ ?? null;
+          if (baseBottom === null) return;
+          for (const tNum of valid) {
+            if (tNum === curNum) {
+              onCommit(f, alignCuboidBottomZ(c, baseBottom, mode));
+            } else {
+              const tCub = overlayCubs[overlayNums.indexOf(tNum)];
+              if (tCub) onCommitOther(tNum, f, alignCuboidBottomZ(tCub, baseBottom, mode));
+            }
+          }
+        };
+        const allGroupNums = [curNum, ...liveNearby.map((b) => b.num)];
+        const effBase = allGroupNums.includes(basePickNum) ? basePickNum : curNum;
+        const openZChecklist = (initBase: number) => {
+          setBasePickNum(initBase);
+          setCheckedNear(new Set(allGroupNums.filter((n) => n !== initBase)));
+          setEditNearNum(0);
+        };
+        const switchBaseInChecklist = (nextBase: number) => {
+          setBasePickNum(nextBase);
+          setCheckedNear((prev) => {
+            const next = new Set(prev);
+            next.delete(nextBase);
+            if (effBase !== nextBase) next.add(effBase);
+            return next;
+          });
+        };
+        const toggleCheckInChecklist = (n: number) => {
+          if (n === effBase) return;
+          setCheckedNear((prev) => {
+            const next = new Set(prev);
+            if (next.has(n)) next.delete(n); else next.add(n);
+            return next;
+          });
+        };
+        const baseBotZ = effBase === curNum ? curBotZ : liveNearby.find((b) => b.num === effBase)?.bottomZ ?? curBotZ;
+        const validChecked = [...checkedNear].filter((n) => n !== effBase && allGroupNums.includes(n));
+        const tipLines: string[] = [];
+        if (curBotZ !== null && curCtrZ !== null) tipLines.push(`Box hiện tại #${curNum} (frame ${f}): đáy z = ${curBotZ.toFixed(2)} m · tâm z = ${curCtrZ.toFixed(2)} m`);
+        if (liveNearby.length) {
+          tipLines.push(
+            `Các box xung quanh ≤ ${NEARBY_MAX_DIST} m (bấm "☑ =z" để mở bảng tích chọn 1 box làm gốc và các box cần căn z bằng nhau):\n`
+            + liveNearby.map((b) => `  • #${b.num} (cách ${b.dist.toFixed(1)} m): đáy z = ${b.bottomZ.toFixed(2)} m · tâm z = ${b.z.toFixed(2)} m (lệch đáy ${fmtDiff(b.bottomZ)})`).join('\n'),
+          );
+        } else if (c) {
+          tipLines.push(`Không có box xung quanh nào trong bán kính ${NEARBY_MAX_DIST} m ở frame này.`);
+        }
+        return (
+          <div style={{ position: 'relative' }} onClick={(e) => e.stopPropagation()}>
+            <div
+              style={{ height: 22, lineHeight: '22px', fontSize: 11, padding: '0 4px', background: '#e0f2fe', color: '#0f172a', borderTop: '1px solid #bae6fd', borderBottom: '1px solid #bae6fd', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', display: 'flex', alignItems: 'center', gap: 4, fontVariantNumeric: 'tabular-nums' }}
+              title={tipLines.length ? tipLines.join('\n') : undefined}
+            >
+              {activeNear && activeCub ? (
+                <>
+                  <b style={{ color: '#0369a1' }}>#{activeNear.num}</b>
+                  <span>z<sub>đáy</sub> <b>{activeNear.bottomZ.toFixed(2)}</b></span>
+                  <button style={{ ...CHIP_BTN, height: 18, padding: '0 5px', fontWeight: 700 }} onClick={() => nudgeOtherZ(-0.02)} title={`Hạ box #${activeNear.num} xuống 2 cm`}>−</button>
+                  <button style={{ ...CHIP_BTN, height: 18, padding: '0 5px', fontWeight: 700 }} onClick={() => nudgeOtherZ(0.02)} title={`Nâng box #${activeNear.num} lên 2 cm`}>+</button>
+                  <button
+                    style={{ ...CHIP_BTN, height: 18, padding: '0 5px', fontWeight: 700, background: '#1d4ed8', color: '#fff', borderRadius: 3 }}
+                    onClick={() => openZChecklist(activeNear.num)}
+                    title={`Mở bảng tích chọn =z với #${activeNear.num} làm box gốc`}
+                  >◉ Làm gốc =z</button>
+                  <button style={{ ...CHIP_BTN, height: 18, padding: '0 4px' }} onClick={() => onOpenObject(activeNear.num)} title={`Chuyển sang xem object #${activeNear.num}`}>↗</button>
+                  <button style={{ ...CHIP_BTN, height: 18, padding: '0 4px' }} onClick={() => setEditNearNum(null)} title="Đóng chỉnh nhanh">✕</button>
+                </>
+              ) : curBotZ !== null ? (
+                <>
+                  <span style={{ color: '#0f172a', fontWeight: 600 }}>z: <b>{curBotZ.toFixed(2)}</b></span>
+                  {liveNearby.length > 0 ? (
+                    <>
+                      <button
+                        style={{ height: 18, padding: '0 6px', fontSize: 11, lineHeight: 1, fontWeight: 700, borderRadius: 4, border: '1px solid #1d4ed8', background: editNearNum === 0 ? '#1e3a8a' : '#2563eb', color: '#fff', cursor: 'pointer' }}
+                        onClick={() => (editNearNum === 0 ? setEditNearNum(null) : openZChecklist(curNum))}
+                        title="Bấm để mở bảng tích chọn 1 box làm gốc (◉) và tích các box (☑) cần căn đáy z bằng nhau ở frame này"
+                      >☑ Tích =z ({liveNearby.length})</button>
+                      {liveNearby.map((b) => {
+                        const diff = Math.abs(b.bottomZ - curBotZ);
+                        const warnZ = diff > NEARBY_Z_TOL;
+                        return (
+                          <span
+                            key={b.num}
+                            onClick={() => setEditNearNum(b.num)}
+                            style={{ background: warnZ ? '#fef3c7' : '#ffffff', border: `1px solid ${warnZ ? '#f59e0b' : '#7dd3fc'}`, borderRadius: 4, padding: '0 4px', height: 17, lineHeight: '16px', color: warnZ ? '#b45309' : '#0369a1', fontWeight: warnZ ? 700 : 600, cursor: 'pointer' }}
+                            title={`#${b.num} (cách ${b.dist.toFixed(1)} m): đáy z = ${b.bottomZ.toFixed(2)} m · tâm z = ${b.z.toFixed(2)} m (${fmtDiff(b.bottomZ)}). Bấm để chỉnh z của #${b.num} hoặc chọn làm gốc =z.`}
+                          >
+                            #{b.num}:{b.bottomZ.toFixed(2)}
+                          </span>
+                        );
+                      })}
+                    </>
+                  ) : (
+                    <span style={{ color: '#64748b' }}>· không có box ≤ 5m</span>
+                  )}
+                </>
+              ) : null}
+            </div>
+            {editNearNum === 0 && liveNearby.length > 0 && c && curBotZ !== null && (
+              <div
+                style={{ position: 'absolute', top: 23, left: 0, zIndex: 30, minWidth: Math.max(size - 4, 230), background: '#ffffff', color: '#0f172a', border: '2px solid #2563eb', borderRadius: 6, boxShadow: '0 6px 18px rgba(0,0,0,0.28)', padding: 8, fontSize: 12 }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, fontWeight: 700, color: '#1e3a8a' }}>
+                  <span>📐 Tích chọn =z · Frame {f}</span>
+                  <span style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      style={{ padding: '1px 6px', fontSize: 11, fontWeight: 600 }}
+                      onClick={() => setCheckedNear(new Set(allGroupNums.filter((n) => n !== effBase)))}
+                      title="Tích chọn tất cả các box còn lại"
+                    >☑ Tích hết</button>
+                    <button
+                      style={{ padding: '1px 6px', fontSize: 11 }}
+                      onClick={() => setCheckedNear(new Set())}
+                      title="Bỏ tích tất cả"
+                    >☐ Bỏ</button>
+                    <button style={{ padding: '1px 6px', fontSize: 11 }} onClick={() => setEditNearNum(null)} title="Đóng bảng chọn">✕</button>
+                  </span>
+                </div>
+                {(() => {
+                  const ptItems = [
+                    { num: curNum, bottomZ: curBotZ, dist: 0, isSelf: true, cub: c as Cuboid | null },
+                    ...liveNearby.map((b) => ({ num: b.num, bottomZ: b.bottomZ, dist: b.dist, isSelf: false, cub: overlayCubs[overlayNums.indexOf(b.num)] ?? null })),
+                  ].map((item) => {
+                    const isBase = item.num === effBase;
+                    const isChecked = !isBase && checkedNear.has(item.num);
+                    const pt: AlignZPointCheck | null = pc && item.cub && baseBotZ !== null
+                      ? evalAlignBottomZPoints(pc, item.cub, baseBotZ)
+                      : null;
+                    return { ...item, isBase, isChecked, pt };
+                  });
+                  const moveWarnItems = ptItems.filter((x) => x.isChecked && x.pt?.warnMove);
+                  const anySuggestResize = moveWarnItems.some((x) => x.pt?.suggestResize);
+                  return (
+                    <>
+                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>
+                        <thead>
+                          <tr style={{ background: '#eff6ff', borderBottom: '1px solid #93c5fd', textAlign: 'left' }}>
+                            <th style={{ padding: '3px 4px', textAlign: 'center' }} title="Chọn 1 box làm gốc">◉ Gốc</th>
+                            <th style={{ padding: '3px 4px', textAlign: 'center' }} title="Tích các box cần căn đáy z theo gốc">☑ =z</th>
+                            <th style={{ padding: '3px 4px' }}>Box</th>
+                            <th style={{ padding: '3px 4px', textAlign: 'right' }}>z đáy</th>
+                            <th style={{ padding: '3px 4px', textAlign: 'right' }}>Chênh</th>
+                            <th style={{ padding: '3px 4px', textAlign: 'right' }} title="Số điểm hiện tại → sau khi dời box (không chỉnh chiều cao). Nếu bị mất điểm sẽ báo ⚠ kèm số điểm khi tăng chiều cao (↕).">Point</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {ptItems.map((item) => {
+                            const dzCm = baseBotZ !== null ? Math.round((item.bottomZ - baseBotZ) * 100) : 0;
+                            const pt = item.pt;
+                            return (
+                              <tr
+                                key={item.num}
+                                onClick={() => (item.isBase ? undefined : toggleCheckInChecklist(item.num))}
+                                style={{ borderBottom: '1px solid #e2e8f0', background: item.isBase ? '#bae6fd' : item.isChecked ? '#dcfce7' : undefined, cursor: item.isBase ? 'default' : 'pointer' }}
+                              >
+                                <td style={{ textAlign: 'center', padding: '4px' }} onClick={(e) => { e.stopPropagation(); switchBaseInChecklist(item.num); }}>
+                                  <input type="radio" name={`zbase-${f}`} checked={item.isBase} onChange={() => switchBaseInChecklist(item.num)} style={{ cursor: 'pointer', width: 15, height: 15 }} />
+                                </td>
+                                <td style={{ textAlign: 'center', padding: '4px' }} onClick={(e) => { e.stopPropagation(); toggleCheckInChecklist(item.num); }}>
+                                  <input type="checkbox" disabled={item.isBase} checked={item.isChecked} onChange={() => toggleCheckInChecklist(item.num)} style={{ cursor: item.isBase ? 'not-allowed' : 'pointer', width: 15, height: 15 }} />
+                                </td>
+                                <td style={{ padding: '4px', fontWeight: 700 }}>
+                                  #{item.num}{item.isSelf ? ' (tôi)' : <span style={{ color: '#64748b', fontWeight: 400 }}> ({item.dist.toFixed(1)}m)</span>}
+                                </td>
+                                <td style={{ padding: '4px', textAlign: 'right', fontWeight: item.isBase ? 700 : 400 }}>{item.bottomZ.toFixed(2)}</td>
+                                <td style={{ padding: '4px', textAlign: 'right', fontWeight: 600, color: item.isBase ? '#0369a1' : Math.abs(dzCm) > 10 ? '#b45309' : '#64748b' }}>
+                                  {item.isBase ? 'GỐC' : `${dzCm >= 0 ? '+' : '−'}${Math.abs(dzCm)}cm`}
+                                </td>
+                                <td
+                                  style={{ padding: '4px', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: pt?.warnMove ? 700 : 400, color: item.isBase ? '#0369a1' : pt?.warnMove ? '#b91c1c' : '#334155' }}
+                                  title={pt ? (item.isBase
+                                    ? `Box gốc đang có ${pt.cur} điểm`
+                                    : `Hiện tại: ${pt.cur} điểm · Dời box (không chỉnh chiều cao): ${pt.afterMove} điểm · Tăng chiều cao (↕): ${pt.afterResize} điểm`) : 'Chưa tải point cloud'}
+                                >
+                                  {!pt ? '—' : item.isBase ? `${pt.cur}` : (
+                                    <>
+                                      {pt.cur}→{pt.afterMove}
+                                      {pt.warnMove && <span style={{ color: '#7c3aed', marginLeft: 3 }}>{pt.suggestResize ? `⚠↕${pt.afterResize}` : '⚠'}</span>}
+                                    </>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                      {moveWarnItems.length > 0 && (
+                        <div style={{ marginTop: 6, padding: '4px 6px', borderRadius: 4, background: '#fef2f2', border: '1px solid #fca5a5', color: '#991b1b', fontSize: 11, lineHeight: 1.35 }}>
+                          ⚠ <b>Căn =z (không chỉnh chiều cao)</b> làm mất điểm ở{' '}
+                          {moveWarnItems.map((x) => `#${x.num} (${x.pt!.cur}→${x.pt!.afterMove}${x.pt!.suggestResize ? `, ↕:${x.pt!.afterResize}` : ''})`).join(', ')}
+                          {anySuggestResize ? ' → nên dùng "↕ Tăng chiều cao =z"!' : '.'}
+                        </div>
+                      )}
+                      <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 4 }}>
+                        <button
+                          disabled={validChecked.length === 0}
+                          style={{ flex: 1, fontWeight: 700, padding: '4px 8px', background: validChecked.length ? '#16a34a' : undefined, color: validChecked.length ? '#fff' : undefined, borderRadius: 4, border: validChecked.length ? '1px solid #15803d' : undefined }}
+                          onClick={() => { alignGroupAtFrame(effBase, validChecked, 'move'); setEditNearNum(null); }}
+                          title={`Dời cả box (giữ nguyên chiều cao sz) để đáy của ${validChecked.length} box đã tích bằng đúng đáy z của gốc #${effBase}`}
+                        >
+                          ✔ Căn =z ({validChecked.length}) theo #{effBase}
+                        </button>
+                        <button
+                          disabled={validChecked.length === 0}
+                          style={{ flex: 1, fontWeight: 700, padding: '4px 8px', background: validChecked.length ? '#7c3aed' : undefined, color: validChecked.length ? '#fff' : undefined, borderRadius: 4, border: validChecked.length ? (anySuggestResize ? '2px solid #4c1d95' : '1px solid #6d28d9') : undefined }}
+                          onClick={() => { alignGroupAtFrame(effBase, validChecked, 'resize'); setEditNearNum(null); }}
+                          title={`Thay vì dời box, giữ nguyên mặt trên và tăng/điều chỉnh chiều cao (sz) của ${validChecked.length} box đã tích để đáy chạm đúng đáy z của gốc #${effBase}`}
+                        >
+                          ↕ Tăng chiều cao =z ({validChecked.length}){anySuggestResize ? ' ★' : ''}
+                        </button>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+            )}
+          </div>
+        );
+      })()}
       {/* Lỗi & gợi ý ở ĐẦU cột, dạng chip một dòng, vùng cao cố định nên các cột không bao giờ lệch hàng; chi tiết ở dưới các view. */}
       <div style={{ height: 40, overflow: 'hidden', display: 'flex', flexWrap: 'wrap', alignContent: 'flex-start', gap: 2, padding: '2px 2px 0', background: '#fafafa' }}>
         {sug && (
@@ -561,17 +867,24 @@ function Column({ kind, onKind, showAll, advise, onAdvice, pwShow = false, groun
         {overlap.map((o) => <span key={o.other} style={{ ...CHIP, background: '#ffd9a8', color: '#5a2d00' }} title={`Chồng với #${o.other} (IoU ${fmtIou(o.ratio)}). Kéo box cam nét đứt trong view để dời object #${o.other} ở frame này (giữ Shift để kéo ở vùng chồng lên box đang xét).`}>⚠ O #{o.other}</span>)}
         {fileFlags.filter((ff) => ff.state === 'open').map((ff) => <span key={ff.kind} style={{ ...CHIP, background: '#ffd6d6', color: '#600' }} title="Flag từ file QC mà tool không tự phát hiện">QC {ff.kind}</span>)}
         {shownMotion && <span style={{ ...CHIP, background: '#ffe9c7', color: '#6b3a00' }} title={shownMotion.message}>⚠ {sym('M')} đi xa</span>}
-        {kind === 'measured' && snap?.warn && <span style={{ ...CHIP, background: '#eaf6d8', color: '#2d5a00' }} title={groundTip(snap)}>⏬ {groundAction(snap)}</span>}
-        {advice && (advice.kind !== kind || advice.conflict) && (
-          <span style={{ ...CHIP, background: advice.conflict ? '#fff0c2' : '#e6f0ff', color: '#233' }} title={advice.detail}>
-            💡 mặt đường: {GROUND_OPT[advice.kind]}{advice.conflict ? ' ⚠' : ''}
-            {advice.kind !== kind && <button onClick={(e) => { e.stopPropagation(); onKind(f, advice.kind); }} style={CHIP_BTN} title="Dùng mặt đường gợi ý cho frame này">✔</button>}
-          </span>
-        )}
+        {nearbyRes && Math.abs(nearbyRes.dz) > NEARBY_Z_TOL && nearbyBoxes[0] && (() => {
+          const zPt = pc && st.cuboid ? evalAlignBottomZPoints(pc, st.cuboid, nearbyBoxes[0].bottomZ) : null;
+          const ptTip = zPt
+            ? ` · Kiểm tra point nếu căn =z (không chỉnh chiều cao): ${zPt.cur}→${zPt.afterMove} pt${zPt.suggestResize ? ` (mất ${zPt.lostMove} pt; tăng chiều cao ↕ giữ ${zPt.afterResize} pt)` : ''}.`
+            : '';
+          return (
+            <span
+              style={{ ...CHIP, background: zPt?.warnMove ? '#fee2e2' : '#e0f2fe', color: zPt?.warnMove ? '#991b1b' : '#0369a1' }}
+              title={`Đáy box ${nearbyRes.dz < 0 ? 'CAO hơn' : 'THẤP hơn'} đáy các box xung quanh 5 m ${cm(nearbyRes.dz)} cm (gần nhất #${nearbyBoxes[0].num} cách ${nearbyBoxes[0].dist.toFixed(1)} m, đáy z = ${nearbyBoxes[0].bottomZ.toFixed(2)} m)${ptTip}`}
+            >
+              ⚠ lệch z #{nearbyBoxes[0].num} ({nearbyRes.dz >= 0 ? '+' : '−'}{cm(nearbyRes.dz)}cm{zPt?.warnMove ? ` · ${zPt.cur}→${zPt.afterMove}pt${zPt.suggestResize ? ' ↕' : ''}` : ''})
+            </span>
+          );
+        })()}
       </div>
       <div style={{ position: 'relative', ...(horizontal ? { display: 'flex', gap: VIEW_GAP } : null) }}>
       {VIEWS.map((v) => (
-        <Cell key={v} reflect={reflect} pwPlane={pwPlane} frame={M} egoPlane={egoPlane} scene={scene} overlays={overlays} tiltOn={tiltOn} mark={mark} ground={M ? null : snap?.groundW ?? null} groundMarks={M ? NO_MARKS : snap?.marks ?? NO_MARKS} contactW={M ? null : snap?.contactW ?? null} autoSnap={autoSnap && lockKind !== null} lockKind={lockKind} ghost={boxV(sug?.box ?? null)} misfit={bad?.level === 'misfit'} view={v} size={size} loc={M ? locView : loc} st={st} half={half} box={box} onPreview={setPreview} onCommit={(c) => onCommit(f, c)} onZoom={onZoom} pan={pan} onPan={onPan} ovCount={overlayCubs.length} onPreviewOther={(i, b) => setOvPrev(b ? { i, box: b } : null)} onCommitOther={commitOther} />
+        <Cell key={v} reflect={reflect} pwPlane={pwPlane} nearbyBoxes={!M && (nearbyShow || kind === 'nearby' || showAll) ? nearbyBoxes : NO_NEARBY} nearbyGroundW={!M && (kind === 'nearby' || showAll) ? nearbyRes?.groundW ?? null : null} frame={M} egoPlane={egoPlane} scene={cellScene} overlays={overlays} tiltOn={tiltOn} mark={mark} ground={M ? null : snap?.groundW ?? null} groundMarks={M ? NO_MARKS : snap?.marks ?? NO_MARKS} contactW={M ? null : snap?.contactW ?? null} autoSnap={autoSnap && lockKind !== null} lockKind={lockKind} ghost={boxV(sug?.box ?? null)} misfit={bad?.level === 'misfit'} view={v} size={size} loc={M ? locView : loc} st={st} half={half} box={box} onPreview={setPreview} onCommit={(c) => onCommit(f, c)} onZoom={onZoom} pan={pan} onPan={onPan} ovCount={overlayCubs.length} onPreviewOther={(i, b) => setOvPrev(b ? { i, box: b } : null)} onCommitOther={commitOther} />
       ))}
       </div>
       {reflect && plane && (
@@ -658,10 +971,9 @@ function Column({ kind, onKind, showAll, advise, onAdvice, pwShow = false, groun
           <button onClick={(e) => { e.stopPropagation(); onIgnoreMotion(f, false); }} style={{ padding: '0 4px' }}>hoàn lại</button>
         </div>
       )}
-      {snap?.warn && (
-        <div style={{ background: '#eaf6d8', color: '#2d5a00', fontSize: 11, padding: '1px 4px' }} title={groundTip(snap)}>
-          ⏬ {groundAction(snap)}: đáy {snap.dz < 0 ? 'cao hơn' : 'thấp hơn'} mặt đường {cm(snap.dz)} cm (±{cm(snap.sigma)}){snap.slopeDeg >= 1 ? ` · dốc ${snap.slopeDeg.toFixed(1)}°${snap.steep ? ' — dốc lớn, đáy chỉ chạm một phía' : ''}` : ''}{' '}
-          <button onClick={(e) => { e.stopPropagation(); onGround(f); }} style={{ padding: '0 4px' }} title={hint('ground.snap', 'Dời box theo z để đáy chạm mặt đường')}>snap</button>
+      {nearbyRes && Math.abs(nearbyRes.dz) > NEARBY_Z_TOL && nearbyBoxes[0] && (
+        <div style={{ background: '#e0f2fe', color: '#075985', fontSize: 11, padding: '1px 4px' }}>
+          ⚠ lệch z 5m: đáy {nearbyRes.dz < 0 ? 'cao hơn' : 'thấp hơn'} box <button onClick={(e) => { e.stopPropagation(); onOpenObject(nearbyBoxes[0]!.num); }} style={{ padding: '0 4px' }}>#{nearbyBoxes[0].num}</button> ({nearbyBoxes[0].bottomZ.toFixed(2)} m, cách {nearbyBoxes[0].dist.toFixed(1)} m) {cm(nearbyRes.dz)} cm
         </div>
       )}
     </div>
@@ -748,7 +1060,8 @@ function Group({ id, title, bg, children }: { id: string; title: ReactNode; bg?:
   );
 }
 
-export function BatchReview({ drift, onSplit, onFocusFrame, job, ann, rows, selectedNum, setSelectedNum, initialFrame, edited, onEdit, onTrack, focus, onView, onSel, onHoverFrame, labels, overlaps, ignoredOverlaps, refView = false, onOpenRef, onCloseRef, openAt = null }: {
+export function BatchReview({ drift, onSplit, onFocusFrame, onAlignZ, job, ann, rows, selectedNum, setSelectedNum, initialFrame, edited, onEdit, onTrack, focus, onView, onSel, onHoverFrame, labels, overlaps, ignoredOverlaps, refView = false, onOpenRef, onCloseRef, openAt = null }: {
+  onAlignZ?: (baseNum: number, targetSpec: string, frameSpec: string, mode?: AlignZMode) => void; // căn z đáy của nhiều box theo 1 box gốc (dời box hoặc tăng chiều cao)
   openAt?: number | null; // mở từ bảng object: cửa sổ bắt đầu đúng ở frame này (frame đầu của object), không nhảy theo frame CVAT lúc vừa mở
   refView?: boolean; // tab Ref: một frame (initialFrame), hai cột Gốc / Gộp đối xứng
   onOpenRef?: (frame?: number) => void; onCloseRef?: () => void;
@@ -826,6 +1139,11 @@ export function BatchReview({ drift, onSplit, onFocusFrame, job, ann, rows, sele
   const setAutoSnap = (v: boolean) => { setAutoSnapState(v); try { kv.set('cvla-autosnap', v ? '1' : '0'); } catch { /* bỏ qua */ } };
   const [rangeFrom, setRangeFrom] = useState('');
   const [rangeTo, setRangeTo] = useState('');
+  const [alignBaseNum, setAlignBaseNum] = useState<number>(num);
+  const [alignPicked, setAlignPicked] = useState<Set<number>>(() => new Set());
+  const [showAlignModal, setShowAlignModal] = useState(false);
+  const [showAllInAlign, setShowAllInAlign] = useState(false);
+  useEffect(() => { setAlignBaseNum(num); setAlignPicked(new Set()); }, [num]);
   const vp = useViewport();
   const [camShow] = useCameraShow();
   useSymbols();
@@ -924,14 +1242,41 @@ export function BatchReview({ drift, onSplit, onFocusFrame, job, ann, rows, sele
     for (const o of overlaps) if (o.a === num || o.b === num) m.set(o.frame, [...(m.get(o.frame) ?? []), { other: o.a === num ? o.b : o.a, ratio: o.ratio }]);
     return m;
   }, [overlaps, num]);
+  // Các box xung quanh trong bán kính 5 m ở các frame đang xem (để hiển thị z, vẽ khung 3D trên 3 view và cho phép kéo sửa trực tiếp).
+  const nearbyAt = useMemo(() => {
+    const m = new Map<number, NearbyBox[]>();
+    if (!track) return m;
+    for (const f of frames) {
+      const target = stateAt(track, f).cuboid;
+      if (!target) continue;
+      const others: { num: number; cuboid: Cuboid }[] = [];
+      for (let i = 0; i < ann.tracks.length; i++) {
+        if (i + 1 === num) continue;
+        const c = stateAt(ann.tracks[i]!, f).cuboid;
+        if (c) others.push({ num: i + 1, cuboid: c });
+      }
+      m.set(f, findNearbyBoxes(target, others));
+    }
+    return m;
+  }, [ann, track, num, framesKey]);
+  // Danh sách box phụ vẽ trên 3 view (gồm cả box chồng lấn và các box xung quanh trong bán kính 5 m): kéo dời, đổi cỡ, xoay được trực tiếp.
   const ovData = useMemo(() => {
     const cubs = new Map<number, Cuboid[]>(), nums = new Map<number, number[]>();
-    for (const f of frames) for (const o of ovAt.get(f) ?? []) {
-      const c = ann.tracks[o.other - 1] ? stateAt(ann.tracks[o.other - 1]!, f).cuboid : null;
-      if (c) { cubs.set(f, [...(cubs.get(f) ?? []), c]); nums.set(f, [...(nums.get(f) ?? []), o.other]); }
+    for (const f of frames) {
+      const seen = new Set<number>();
+      const add = (otherNum: number) => {
+        if (seen.has(otherNum)) return;
+        const c = ann.tracks[otherNum - 1] ? stateAt(ann.tracks[otherNum - 1]!, f).cuboid : null;
+        if (!c) return;
+        seen.add(otherNum);
+        cubs.set(f, [...(cubs.get(f) ?? []), c]);
+        nums.set(f, [...(nums.get(f) ?? []), otherNum]);
+      };
+      for (const o of ovAt.get(f) ?? []) add(o.other);
+      if (prefs.gnearby) for (const b of nearbyAt.get(f) ?? []) add(b.num);
     }
     return { cubs, nums };
-  }, [ovAt, framesKey, ann]);
+  }, [ovAt, nearbyAt, prefs.gnearby, framesKey, ann]);
   const ovCubs = ovData.cubs, ovNums = ovData.nums;
   // Cặp đã bỏ qua: ghi chú ở từng frame mà hai object vẫn chồng nhau (frame → số thứ tự object kia)
   const ovIgnAt = useMemo(() => {
@@ -940,10 +1285,16 @@ export function BatchReview({ drift, onSplit, onFocusFrame, job, ann, rows, sele
     return m;
   }, [ignoredOverlaps, num]);
   const EMPTY_NUMS: number[] = [];
-  /** Dời box của object kia (đang chồng lấn với object đang chọn) ở frame f: ghi vào nháp như một lần sửa của object đó, hoàn tác được. */
+  /** Sửa box xung quanh 5 m (hoặc box chồng lấn) ở frame f: ghi vào nháp như một lần sửa của object đó, hoàn tác được (Ctrl+Z). */
   const commitOther = (n: number, f: number, cub: Cuboid) => {
-    onEdit(n - 1, f, cub, false);
-    setNote(`Đã dời object #${n} ở frame ${f} (đang chồng lấn với #${num}). Hoàn tác được.`);
+    const cur = ann.tracks[n - 1] ? stateAt(ann.tracks[n - 1]!, f).cuboid : null;
+    const otherRow = rows.find((r) => r.num === n);
+    const otherTrack = ann.tracks[n - 1];
+    const otherOwn = (() => { try { const v = kv.get(`cvla-dyn:${job.id}:${n}`); if (v === '1') return true; if (v === '0') return false; } catch { /* bỏ qua */ } return null; })();
+    const otherAuto = otherTrack ? resolveDyn(otherTrack, specs.get(otherTrack.label_id), dynClasses[otherRow?.label ?? ''] ?? defaultDyn(otherRow?.label ?? ''), dynRules) : { dyn: true };
+    const otherDyn = otherOwn ?? otherAuto.dyn;
+    onEdit(n - 1, f, cub, !otherDyn && !!cur && !sameSize(cur, cub));
+    setNote(`Đã sửa object #${n} ở frame ${f} (z_đáy = ${(cub.z - cub.sz / 2).toFixed(2)} m). Hoàn tác được (Ctrl+Z).`);
   };
   useEffect(() => { onSel(selFrame); }, [selFrame]);
 
@@ -1166,6 +1517,13 @@ export function BatchReview({ drift, onSplit, onFocusFrame, job, ann, rows, sele
     const r = range();
     if (r && track) apply(removeInnerKeyframes(track, r[0], r[1]), `Đã mở khoá ${'{n}'} keyframe ở giữa ${r[0]}–${r[1]} (giữ hai đầu mút). Hoàn tác được.`, 'Không có keyframe nào ở giữa khoảng này để gỡ.');
   };
+  const flipTrack180 = () => {
+    if (track) apply(rotateKeyframes180(track), `Đã xoay 180° cho toàn bộ ${'{n}'} keyframe của object #${num}. Hoàn tác được.`, 'Object này chưa có keyframe nào để xoay.');
+  };
+  const flipRange180 = () => {
+    const r = range();
+    if (r && track) apply(rotateKeyframes180(track, r[0], r[1]), `Đã xoay 180° cho ${'{n}'} keyframe trong khoảng ${r[0]}–${r[1]}. Hoàn tác được.`, 'Không có keyframe nào trong khoảng này để xoay.');
+  };
   const selSt = track && selFrame !== null ? stateAt(track, selFrame) : null;
   /** ③ Select range: bật / hủy chế độ chọn khoảng bằng hai tiêu đề cột. */
   const togglePick = () => {
@@ -1206,17 +1564,34 @@ export function BatchReview({ drift, onSplit, onFocusFrame, job, ann, rows, sele
   const snapWhy = useRef('');
   const groundFrame = (f: number): boolean => {
     snapWhy.current = '';
-    const sf = [kindOf(f)];
+    let sf = kindOf(f);
     const st = track ? stateAt(track, f) : null;
-    const g = snaps.get(f);
     if (!st?.cuboid) { snapWhy.current = 'frame này không có box'; return false; }
-    if (!g) { snapWhy.current = 'chưa đo được mặt đường ở frame này (point cloud chưa tải xong hoặc ngoài bán kính đo)'; return false; }
-    if (!g.confident) { snapWhy.current = 'mặt đường đo được chưa đủ chắc chắn (cần ≥ 2 cung cùng tầng hoặc lớp tiếp xúc xác nhận, không mơ hồ)'; return false; } // chỉ dời khi đủ căn cứ
-    // Đo lại tại vị trí sau khi dời: phép đo phụ thuộc đáy box, hai lần phải ra cùng mặt đường, không thì không dời.
-    const pc = pointClouds.peek(f);
-    if (!pc) { snapWhy.current = 'point cloud của frame này chưa có trong bộ nhớ'; return false; }
     const c0 = st.cuboid;
-    if (sf[0] === 'measured' && !confirmSnap(localize(pc, c0, 16, f), c0.sx, c0.sy, c0.sz, { cu: 0, cv: 0, cw: 0, range: Math.hypot(c0.x, c0.y) }, g)) { snapWhy.current = 'đo lại tại chỗ cho ra mặt đường khác (hai lần đo không khớp)'; return false; }
+    let g = snaps.get(f) ?? null;
+    const pc = pointClouds.peek(f);
+    // Kiểm chứng mặt đường đo riêng nếu đang chọn 'measured'
+    let measuredOk = false;
+    if (sf === 'measured' && g && g.confident) {
+      if (!pc) { snapWhy.current = 'point cloud của frame này chưa có trong bộ nhớ'; }
+      else if (confirmSnap(localize(pc, c0, 16, f), c0.sx, c0.sy, c0.sz, { cu: 0, cv: 0, cw: 0, range: Math.hypot(c0.x, c0.y) }, g)) {
+        measuredOk = true;
+      } else {
+        snapWhy.current = 'đo lại tại chỗ cho ra mặt đường khác (hai lần đo không khớp)';
+      }
+    }
+    // Ưu tiên mặt đường trước: nếu 'measured' không đo được / chưa đủ chắc chắn, tự động thử Patchwork++ rồi tới đáy các box xung quanh
+    if (sf === 'measured' && !measuredOk) {
+      const nb = nearbyAt.get(f) ?? NO_NEARBY;
+      const nbG = nearbyGround(nb, c0.z, c0.sz);
+      if (nbG && nbG.confident) {
+        g = nbG;
+        sf = 'nearby';
+      }
+    }
+    if (!g) { snapWhy.current = sf === 'nearby' ? `không có box xung quanh nào trong bán kính ${NEARBY_MAX_DIST} m ở frame này` : 'chưa đo được mặt đường ở frame này (point cloud chưa tải xong, ngoài bán kính đo và không có box xung quanh)'; return false; }
+    if (!g.confident) { snapWhy.current = snapWhy.current || 'mặt đường đo được chưa đủ chắc chắn (cần ≥ 2 cung cùng tầng hoặc lớp tiếp xúc xác nhận, không mơ hồ)'; return false; }
+    if (sf === 'pw' && !pc) { snapWhy.current = 'point cloud của frame này chưa có trong bộ nhớ'; return false; }
     // Mặt dốc: nghiêng box song song mặt đường (roll / pitch) nếu bật và dốc đủ rõ; không thì chỉ dời z.
     if (prefs.tilt && g.method === 'plane' && g.plane && g.dzTilt !== undefined && (g.slopeDeg ?? 0) >= 1) {
       const t = tiltFromPlane(g.plane.a, g.plane.b, st.cuboid.yaw);
@@ -1310,18 +1685,23 @@ export function BatchReview({ drift, onSplit, onFocusFrame, job, ann, rows, sele
     }, 300);
     return () => { live = false; window.clearTimeout(timer); };
   }, [track, anyMeasured, frameKind, prefs.gkind, prefs.gshowAll, warn, cloudTick, start, stop, thrVer]);
-  // Tất cả lỗi đang có của object (cả track): lệch / ít điểm, đáy lơ lửng / chìm, chồng lấn; bỏ các frame đã bỏ qua.
+  // Quét tự động cả track của object đang chọn: tìm mọi frame mà đáy box lệch quá 10 cm so với các box xung quanh trong bán kính 5 m.
+  const nearbyZTrack = useMemo(() => {
+    if (!track) return [];
+    const all = scanAllNearbyZ(ann.tracks, stateAt, start, stop);
+    return (all.get(num) ?? []).map((x) => x.frame);
+  }, [ann, track, num, start, stop]);
+  // Tất cả lỗi đang có của object (cả track): lệch z quanh 5m, lệch / ít điểm, chồng lấn; bỏ các frame đã bỏ qua.
   const allWarn = useMemo(() => {
-    const misfit: number[] = [], sparse: number[] = [], ground: number[] = [], overl: number[] = [];
+    const misfit: number[] = [], sparse: number[] = [], overl: number[] = [];
     for (const [f, r] of fitSeries.fits) {
       if (r.level === 'misfit') { if (prefs.suggest && !ign.has(ignoreKey(job.id, num, f))) misfit.push(f); }
       else if (r.level === 'sparse') sparse.push(f);
     }
-    for (const [f, g] of series) if (g?.warn) ground.push(f);
     for (const f of ovAt.keys()) overl.push(f);
     const asc = (a: number, b: number) => a - b;
-    return { misfit: misfit.sort(asc), sparse: sparse.sort(asc), ground: ground.sort(asc), overl: overl.sort(asc) };
-  }, [fitSeries, series, ovAt, ign, job.id, num, prefs.suggest]);
+    return { znear: [...nearbyZTrack].sort(asc), misfit: misfit.sort(asc), sparse: sparse.sort(asc), overl: overl.sort(asc) };
+  }, [fitSeries, nearbyZTrack, ovAt, ign, job.id, num, prefs.suggest]);
   // Còn frame có box chưa có point cloud (đang tải ngầm): lệch / ít điểm / đáy của track chưa đủ dữ liệu → viền vàng.
   const cloudPartial = fitSeries.checked < (row?.assigned ?? 0);
 
@@ -1366,6 +1746,8 @@ export function BatchReview({ drift, onSplit, onFocusFrame, job, ann, rows, sele
         case 'zoom.out': zoomBy(1 / 1.25); break;
         case 'zoom.reset': setZoom(1); setPan(NO_PAN); break;
         case 'kf.unlockInner': unlockInner(); break;
+        case 'yaw.flipTrack': flipTrack180(); break;
+        case 'yaw.flipRange': flipRange180(); break;
         case 'kf.toggle': {
           const tgt = hoverRef.current ?? selFrame;
           if (tgt === null) setNote('Rê chuột lên một cột frame (hoặc chọn cột) rồi nhấn phím.');
@@ -1383,17 +1765,17 @@ export function BatchReview({ drift, onSplit, onFocusFrame, job, ann, rows, sele
   /** Một cột frame (lưới Batch Review và hai cột của tab Ref dùng chung). */
   const colEl = (c: (typeof cols)[number], key: string, sz: number, extra: { refl?: RefState | null; onBelow?: (f: number, n: number) => void; onRefPlane?: (f: number, d: number | null) => void; half?: number; locHalf?: number; horizontal?: boolean } = {}) => (
     <Column
-      key={key} f={c.f} size={sz} st={c.st} refCub={c.ref} half={extra.half ?? half} locHalf={extra.locHalf ?? locHalf} horizontal={extra.horizontal} selected={selFrame === c.f} pan={panEff} onPan={setPanClamped}
+      key={key} curNum={num} f={c.f} size={sz} st={c.st} refCub={c.ref} half={extra.half ?? half} locHalf={extra.locHalf ?? locHalf} horizontal={extra.horizontal} selected={selFrame === c.f} pan={panEff} onPan={setPanClamped}
       edited={edited.has(`${num}:${c.f}`)} warn={warn} fixed={!dyn} ignored={ign.has(ignoreKey(job.id, num, c.f))}
       onIgnore={(f, on) => ignoreFrames([f], on)}
       motion={c.mot} motionIgnored={ign.has(motionKey(job.id, num, c.f))}
       onIgnoreMotion={ignoreMotion}
-      kind={kindOf(c.f)} onKind={setFrameKind} showAll={prefs.gshowAll} advise={prefs.gadvise} onAdvice={(f, a) => setAdvs((m) => (m.get(f) === a ? m : new Map(m).set(f, a)))} autoSnap={autoSnap} pwShow={kindOf(c.f) === 'pw' || prefs.gshowAll} groundOv={series.get(c.f) ?? null} groundOn={kindOf(c.f) === 'measured' || prefs.gshowAll} egoOn={kindOf(c.f) === 'ego' || prefs.gshowAll} suggestOn={prefs.suggest} onGround={(f) => { if (!groundFrame(f)) setNote(`Không snap được frame ${f}: ${snapWhy.current || 'không rõ lý do'}.`); }}
+      kind={kindOf(c.f)} onKind={setFrameKind} showAll={prefs.gshowAll} advise={prefs.gadvise} onAdvice={(f, a) => setAdvs((m) => (m.get(f) === a ? m : new Map(m).set(f, a)))} autoSnap={autoSnap} pwShow={kindOf(c.f) === 'pw' || prefs.gshowAll} nearbyBoxes={nearbyAt.get(c.f) ?? NO_NEARBY} nearbyShow={prefs.gnearby} groundOv={series.get(c.f) ?? null} groundOn={kindOf(c.f) === 'measured' || prefs.gshowAll} egoOn={kindOf(c.f) === 'ego' || prefs.gshowAll} suggestOn={prefs.suggest} onGround={(f) => { if (!groundFrame(f)) setNote(`Không snap được frame ${f}: ${snapWhy.current || 'không rõ lý do'}.`); }}
       onSnap={(f, g) => setSnaps((m) => (m.get(f) === g ? m : new Map(m).set(f, g)))}
       onSuggest={(f, s) => setSugs((m) => (m.get(f) === s ? m : new Map(m).set(f, s)))} onAccept={accept}
       onFit={(f, r) => setFits((m) => (m.get(f) === r ? m : new Map(m).set(f, r)))} onSelect={() => onPickSelect(c.f)}
       onLoaded={(f) => setLoaded((s) => new Set(s).add(f))}
-      onCommit={commit} onZoom={zoomBy} onToggleKf={toggleKf} overlap={ovAt.get(c.f) ?? []} overlayCubs={ovCubs.get(c.f) ?? EMPTY_CUBS} overlayNums={ovNums.get(c.f) ?? EMPTY_NUMS} onCommitOther={commitOther} ignoredOverlap={ovIgnAt.get(c.f) ?? EMPTY_NUMS} onRestoreOverlap={(o) => { ignoreStore.set([overlapKey(job.id, num, o)], false); setNote(`Đã hoàn lại cặp #${Math.min(num, o)}–#${Math.max(num, o)}: báo lại chồng lấn ở mọi frame.`); }} onIgnoreOverlap={(o) => { ignoreStore.set([overlapKey(job.id, num, o)], true); setNote(`Đã bỏ qua cặp #${Math.min(num, o)}–#${Math.max(num, o)} (mọi frame).`); }} onOpenObject={setSelectedNum} tiltOn={prefs.tilt} onFocusFrame={onFocusFrame} fileFlags={(fileFlags.get(c.f) ?? NO_FLAGS).filter((x) => !x.det)} onMarkFlag={markFlagAsk} issues={issueMap.get(c.f) ?? NO_ISSUES} issueIgnored={(k) => ign.has(issueKey(job.id, num, c.f, k))} onIgnoreIssue={ignoreIssueAsk} qcOn={qcOn} qcNote={qcNotes[qcKey(job.id, num, c.f)] ?? ''} onQcNote={(f, t) => qcStore.set(job.id, num, f, t)} onToggleOutside={toggleOutside} onHover={(f) => { hoverRef.current = f; onHoverFrame(f); }} scene={scene}
+      onCommit={commit} onZoom={zoomBy} onToggleKf={toggleKf} overlap={ovAt.get(c.f) ?? []} overlayCubs={ovCubs.get(c.f) ?? EMPTY_CUBS} overlayNums={ovNums.get(c.f) ?? EMPTY_NUMS} onCommitOther={commitOther} onAlignFrame={onAlignZ ? (bNum, targets, fr, mode) => onAlignZ(bNum, targets.map((n) => clientIdOf(ann.tracks, n)).join(','), String(fr), mode) : undefined} ignoredOverlap={ovIgnAt.get(c.f) ?? EMPTY_NUMS} onRestoreOverlap={(o) => { ignoreStore.set([overlapKey(job.id, num, o)], false); setNote(`Đã hoàn lại cặp #${Math.min(num, o)}–#${Math.max(num, o)}: báo lại chồng lấn ở mọi frame.`); }} onIgnoreOverlap={(o) => { ignoreStore.set([overlapKey(job.id, num, o)], true); setNote(`Đã bỏ qua cặp #${Math.min(num, o)}–#${Math.max(num, o)} (mọi frame).`); }} onOpenObject={setSelectedNum} tiltOn={prefs.tilt} onFocusFrame={onFocusFrame} fileFlags={(fileFlags.get(c.f) ?? NO_FLAGS).filter((x) => !x.det)} onMarkFlag={markFlagAsk} issues={issueMap.get(c.f) ?? NO_ISSUES} issueIgnored={(k) => ign.has(issueKey(job.id, num, c.f, k))} onIgnoreIssue={ignoreIssueAsk} qcOn={qcOn} qcNote={qcNotes[qcKey(job.id, num, c.f)] ?? ''} onQcNote={(f, t) => qcStore.set(job.id, num, f, t)} onToggleOutside={toggleOutside} onHover={(f) => { hoverRef.current = f; onHoverFrame(f); }} scene={scene} maxZ={prefs.hideHigh ? 3 : null}
       refl={extra.refl ?? null} onBelow={extra.onBelow} onRefPlane={extra.onRefPlane}
     />
   );
@@ -1492,215 +1874,97 @@ export function BatchReview({ drift, onSplit, onFocusFrame, job, ann, rows, sele
         setBindMenu({ id, x: e.clientX - (b?.left ?? 0), y: e.clientY - (b?.top ?? 0) });
       }}
     >
-      {/* Nhóm điều khiển: người dùng tự sắp (kéo ⠿ ở tiêu đề để chuyển nhóm, kéo vạch để đổi rộng / cao), xem ControlLayout.
-          Mặc định 3 hàng (chủ dự án 2026-10-30): Keyframe & kích thước + Outside · Gợi ý & mặt đất + QC · Object & cửa sổ + Hiển thị. */}
+      {/* Nhóm điều khiển (2 hàng gọn: Hàng 1 Object & cửa sổ · Hàng 2 Keyframe & kích thước + Gợi ý & box quanh 5m). */}
       <ControlLayout groups={{
-        '3': (
-          <Group id="3" title={<>Keyframe & kích thước <Help text="🔒 / 🔓 trên tiêu đề cột hoặc nút 🔒 frame: khoá / mở khoá frame đang chọn. 🔓 KF giữa: mở khoá keyframe ở giữa Phạm vi. Rê chuột lên nút để xem phím tắt." /></>} bg="#f4f4f4">
-          <label title={`Chỉ áp dụng cho object #${num} đang chọn, không đổi cả class. BẬT: kích thước nội suy giữa các keyframe. TẮT (static): đổi kích thước ở một frame thì áp cho mọi keyframe của object. Hiện đang: ${dynWhy}. Mặc định theo class / attribute đặt ở tab Dynamic size.`} style={{ fontWeight: 600 }}>
-            <input type="checkbox" checked={dyn} onChange={(e) => setDyn(e.target.checked)} /> Dynamic size · #{num}
-          </label>
-          {own !== null && <button onClick={clearOwnDyn} title={hint('dyn.ownReset', 'Theo class: bỏ công tắc riêng, quay về theo attribute / class (tab Dynamic size)')}>↺</button>}
-          {!dyn && <button disabled={selFrame === null} onClick={() => unifySize()} title={hint('size.unify', `Đồng bộ size: lấy kích thước của frame đang chọn (${selFrame ?? 'chưa chọn, bấm tiêu đề cột'}) áp cho mọi keyframe của object (hoàn tác được)`)}>Đồng bộ</button>}
-          <span style={{ whiteSpace: 'nowrap' }}>
-          <b title="Khoảng frame mà các nút Keyframe và Outside bên cạnh tác động (khác với khoảng đang hiển thị ở nhóm Object & cửa sổ). Mặc định bằng cửa sổ đang xem, tự đặt lại khi đổi cửa sổ.">Phạm vi</b>{' '}
-          <span>
-            frame{' '}
-            <input value={rangeFrom} onChange={(e) => setRangeFrom(e.target.value)} size={3} style={{ width: 44 }} /> →{' '}
-            <input value={rangeTo} onChange={(e) => setRangeTo(e.target.value)} size={3} style={{ width: 44 }} />
-          </span>
-          </span>
-          <button
-            disabled={!selSt?.cuboid}
-            onClick={() => selFrame !== null && toggleKf(selFrame)}
-            title={hint('kf.toggle', selSt?.status === 'key'
-              ? 'Mở khoá frame đang chọn: keyframe về nội suy. Chọn frame bằng cách bấm tiêu đề cột.'
-              : 'Khoá frame đang chọn thành keyframe (giá trị giữ nguyên). Chọn frame bằng cách bấm tiêu đề cột.')}
-          >{selSt?.status === 'key' ? '🔓' : '🔒'} frame <span style={{ display: 'inline-block', minWidth: '2ch', textAlign: 'left', fontVariantNumeric: 'tabular-nums' }}>{selFrame ?? '…'}</span></button>
-          <button onClick={unlockInner} title={hint('kf.unlockInner', 'Mở khoá keyframe ở giữa: gỡ mọi keyframe nằm hẳn bên trong Phạm vi, giữ hai đầu mút; frame về nội suy')}>🔓 KF giữa</button>
-  
+        '6': (
+          <Group id="6" title={<>Object & cửa sổ</>} bg="#f8fafc">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, paddingRight: 8, borderRight: '1px solid #cbd5e1' }}>
+              <IdBox value={num} max={max} onCommit={pickId} />
+              <button disabled={!canBack} onClick={goBack} title={hint('obj.back', canBack ? `Về object #${back!.num} vừa xem (cửa sổ từ frame ${back!.at})` : 'Về object xem trước đó (chưa có)')}>↶</button>
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, paddingRight: 8, borderRight: '1px solid #cbd5e1' }}>
+              <button disabled={k === 0} onClick={() => setK(0)} title={hint('win.first', 'Về cửa sổ đầu tiên')}>|◀</button>
+              <button disabled={k === 0} onClick={() => setK(k - 1)} title={hint('win.prev', 'Cửa sổ frame trước')}>◀</button>
+              <span style={{ display: 'inline-block', minWidth: '6.5em', textAlign: 'center', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>Cửa sổ {k + 1}/{nWin}</span>
+              <button disabled={k >= nWin - 1} onClick={() => setK(k + 1)} title={hint('win.next', 'Cửa sổ frame sau')}>▶</button>
+              <button disabled={k >= nWin - 1} onClick={() => setK(nWin - 1)} title={hint('win.last', 'Tới cửa sổ cuối cùng')}>▶|</button>
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, paddingRight: 8, borderRight: '1px solid #cbd5e1' }} title="Cửa sổ đang hiện. Nhập a: bắt đầu cửa sổ từ frame a, b tự thành a + số frame - 1 (mặc định 6 frame). Sửa b: đổi số frame hiển thị (b - a + 1). Enter để áp dụng.">
+              <span>Frame</span>
+              <input value={winA} onChange={(e) => setWinA(e.target.value.replace(/\D/g, ''))} onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} onBlur={commitA} onFocus={(e) => e.target.select()} size={3} style={{ width: 42 }} />
+              <span>→</span>
+              <input value={winB} onChange={(e) => setWinB(e.target.value.replace(/\D/g, ''))} onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} onBlur={commitB} onFocus={(e) => e.target.select()} size={3} style={{ width: 42 }} />
+              <span style={{ color: '#475569', fontVariantNumeric: 'tabular-nums' }}>({frames.length})</span>
+              <label style={{ marginLeft: 4 }}><input type="checkbox" checked={prefs.keyOnly} onChange={(e) => updatePrefs({ ...prefs, keyOnly: e.target.checked })} /> chỉ KF</label>
+              {viewFrom !== '' && <button onClick={() => { forceFirst.current = true; setViewFrom(''); }} title={hint('win.fromStart', 'Quay về đầu job')}>⟲ từ đầu</button>}
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <label title={`Reflection mode cho riêng object #${num}: dựng box ảo đối xứng với box qua mặt phản chiếu (mặc định mặt dưới box) và gộp điểm phản chiếu vào box chính để hình vật nét hơn. Bật thì có tab Ref cạnh tab Batch Review.`} style={{ fontWeight: 600 }}>
+                <input type="checkbox" checked={refS.on} onChange={(e) => refStore.set(job.id, num, { on: e.target.checked })} /> ref mode
+              </label>
+              {refS.on && <button onClick={() => onOpenRef?.(selFrame ?? cols.find((c) => c.st.cuboid)?.f)} title="Mở tab Ref ở frame đang chọn (chưa chọn thì frame đầu có box của cửa sổ)">Mở tab Ref</button>}
+              {panned && <button onClick={() => setPan(NO_PAN)} style={{ fontWeight: 700, color: '#a16207' }} title={hint('view.center', 'Đưa khung nhìn về giữa box')}>⌖ Về giữa</button>}
+            </span>
           </Group>
         ),
-        '4': (
-          <Group id="4" title={<>Outside</>} bg="#fff4f4">
-          <button
-            disabled={selFrame === null}
-            onClick={() => selFrame !== null && toggleOutside(selFrame)}
-            title={hint('outside.from', 'Outside từ frame đang chọn tới keyframe kế tiếp; nếu frame đang là outside thì đưa object trở lại. Chọn frame bằng cách bấm tiêu đề cột.')}
-          >① ⛔ Outside — frame <span style={{ display: 'inline-block', minWidth: '2ch', textAlign: 'left', fontVariantNumeric: 'tabular-nums' }}>{selFrame ?? '…'}</span></button>
-          <button onClick={outsideRange} title={hint('outside.window', 'Đặt outside cho mọi frame có box trong cửa sổ đang hiển thị; frame ngay sau cửa sổ giữ nguyên trạng thái')}>② ⛔ Current window</button>
-          <button
-            onClick={togglePick}
-            style={{ background: pick ? '#ffd9d9' : undefined, fontWeight: pick ? 700 : 400 }}
-            title={hint('outside.pick', 'Select range: bấm nút rồi bấm tiêu đề hai cột (đầu và cuối khoảng, có thể ở hai cửa sổ khác nhau): mọi frame có box trong khoảng thành outside. Esc hoặc bấm lại để hủy.')}
-          >{pick ? (pick.first === null ? '③ Bấm cột đầu…' : `③ Bấm cột cuối (từ ${pick.first})…`) : '③ ⛔ Select range'}</button>
+        '3': (
+          <Group id="3" title={<>Keyframe & kích thước <Help text="🔒 / 🔓 trên tiêu đề cột hoặc nút 🔒 frame: khoá / mở khoá frame đang chọn. 🔓 KF giữa: mở khoá keyframe ở giữa Phạm vi. Rê chuột lên nút để xem phím tắt." /></>} bg="#f8fafc">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, paddingRight: 8, borderRight: '1px solid #cbd5e1' }}>
+              <label title={`Chỉ áp dụng cho object #${num} đang chọn, không đổi cả class. BẬT: kích thước nội suy giữa các keyframe. TẮT (static): đổi kích thước ở một frame thì áp cho mọi keyframe của object. Hiện đang: ${dynWhy}. Mặc định theo class / attribute đặt ở tab Dynamic size.`} style={{ fontWeight: 600 }}>
+                <input type="checkbox" checked={dyn} onChange={(e) => setDyn(e.target.checked)} /> Dynamic · #{num}
+              </label>
+              {own !== null && <button onClick={clearOwnDyn} title={hint('dyn.ownReset', 'Theo class: bỏ công tắc riêng, quay về theo attribute / class (tab Dynamic size)')}>↺</button>}
+              {!dyn && <button disabled={selFrame === null} onClick={() => unifySize()} title={hint('size.unify', `Đồng bộ size: lấy kích thước của frame đang chọn (${selFrame ?? 'chưa chọn, bấm tiêu đề cột'}) áp cho mọi keyframe của object (hoàn tác được)`)}>Đồng bộ</button>}
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, paddingRight: 8, borderRight: '1px solid #cbd5e1', whiteSpace: 'nowrap' }}>
+              <b title="Khoảng frame mà các nút Keyframe và Xoay 180° bên cạnh tác động. Mặc định bằng cửa sổ đang xem, tự đặt lại khi đổi cửa sổ.">Phạm vi</b>
+              <input value={rangeFrom} onChange={(e) => setRangeFrom(e.target.value)} size={3} style={{ width: 42 }} />
+              <span>→</span>
+              <input value={rangeTo} onChange={(e) => setRangeTo(e.target.value)} size={3} style={{ width: 42 }} />
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+              <button
+                disabled={!selSt?.cuboid}
+                onClick={() => selFrame !== null && toggleKf(selFrame)}
+                title={hint('kf.toggle', selSt?.status === 'key'
+                  ? 'Mở khoá frame đang chọn: keyframe về nội suy. Chọn frame bằng cách bấm tiêu đề cột.'
+                  : 'Khoá frame đang chọn thành keyframe (giá trị giữ nguyên). Chọn frame bằng cách bấm tiêu đề cột.')}
+              >{selSt?.status === 'key' ? '🔓' : '🔒'} frame <span style={{ display: 'inline-block', minWidth: '2ch', textAlign: 'left', fontVariantNumeric: 'tabular-nums' }}>{selFrame ?? '…'}</span></button>
+              <button onClick={unlockInner} title={hint('kf.unlockInner', 'Mở khoá keyframe ở giữa: gỡ mọi keyframe nằm hẳn bên trong Phạm vi, giữ hai đầu mút; frame về nội suy')}>🔓 KF giữa</button>
+              <button onClick={flipRange180} title={hint('yaw.flipRange', 'Xoay 180° (đảo ngược hướng yaw) cho các keyframe nằm trong Phạm vi bên cạnh (hoàn tác được)')}>↻ 180° phạm vi</button>
+              <button onClick={flipTrack180} title={hint('yaw.flipTrack', `Xoay 180° (đảo ngược hướng yaw) cho toàn bộ keyframe của object #${num} (hoàn tác được)`)}>↻ 180° cả track</button>
+            </span>
           </Group>
         ),
         '5': (
-          <Group id="5" title={<>Gợi ý & mặt đất</>} bg="#f0fbff">
-          <button
-            onClick={acceptSelectedOrAll}
-            disabled={![...sugs.values()].some(Boolean)}
-            style={{ fontWeight: 700, background: [...sugs.values()].some(Boolean) ? '#c9f3ff' : undefined }}
-            title={hint('suggest.accept', 'Áp box gợi ý (nét đứt xanh lơ) cho frame đang chọn; nếu chưa chọn frame thì cho mọi frame có gợi ý trong cửa sổ.')}
-          >✔ Chấp nhận{[...sugs.entries()].filter(([f, s]) => s && frames.includes(f)).length ? ` · ${[...sugs.entries()].filter(([f, s]) => s && frames.includes(f)).length}` : ''}</button>
-          <button
-            onClick={ignoreSelectedOrAll}
-            disabled={![...sugs.values()].some(Boolean)}
-            title={hint('suggest.ignore', 'Bỏ qua gợi ý (nét đứt xanh lơ) của frame đang chọn; nếu chưa chọn frame thì của mọi frame có gợi ý trong cửa sổ.')}
-          >✖ Bỏ qua</button>
-          <button
-            onClick={groundSelectedOrAll}
-            title={hint('ground.snap', 'Ground snap: ước lượng mặt đường quanh chân box (đường xanh lá nét đứt ở view Bên/Trước) rồi hạ/nâng box cho đáy chạm đất. Frame đang chọn, hoặc cả cửa sổ nếu chưa chọn.')}
-          >⏬ Ground snap</button>
-          <label title="sg size = gợi ý kích thước box: khi box lệch cụm điểm, đề xuất box mới (nét đứt xanh lơ, nút ✔ nhận) kèm cảnh báo ⚠ lệch. Tắt: không có gợi ý và không có cảnh báo lệch (⚠ ít điểm vẫn hiện)." style={{ fontWeight: 600 }}>
-            <input type="checkbox" checked={prefs.suggest} onChange={(e) => updatePrefs({ ...prefs, suggest: e.target.checked })} /> sg size
-          </label>
-          <GroundPick
-            kind={prefs.gkind} label="mặt đường"
-            onChange={(k) => updatePrefs({ ...prefs, gkind: k })}
-            title="Mặt đường mặc định cho các frame chưa chọn riêng (mỗi frame có dropdown riêng ở đầu cột, đổi ở frame nào chỉ ảnh hưởng frame đó). Chỉ chọn 1: Ground snap và gr lock dùng mặt đường này."
-          />
-          <label title="Hiện cả 3 mặt đường để so sánh: đo riêng (vạch xanh lá + chấm), ego z=0 (vàng chấm), Patchwork++ (tím nét đứt). Chỉ để xem: Ground snap / lock vẫn dùng đúng nguồn đã chọn.">
-            <input type="checkbox" checked={prefs.gshowAll} onChange={(e) => updatePrefs({ ...prefs, gshowAll: e.target.checked })} /> hiện cả 3
-          </label>
-          <label title="sg road = gợi ý chọn mặt đường: mỗi frame đo cả 3 nguồn rồi gợi ý một nguồn (đo riêng nếu đủ tin → Patchwork++ → ego z=0) bằng chip 💡 ở đầu cột; ⚠ khi đo riêng và Patchwork++ lệch nhau nhiều. Bật sẽ chạy Patchwork++ cho các frame đang hiện.">
-            <input type="checkbox" checked={prefs.gadvise} onChange={(e) => updatePrefs({ ...prefs, gadvise: e.target.checked })} /> sg road
-          </label>
-          <button onClick={applyAdvice} disabled={!prefs.gadvise} title="Chọn nguồn mặt đường theo gợi ý cho mọi frame đang hiện của object (chỉ đổi lựa chọn, chưa dời box; bấm Ground snap để áp).">💡 Áp gợi ý</button>
-          <label title="gr lock = tự bám mặt đất khi kéo: sau mỗi lần dời / đổi cỡ box bằng chuột, tự đặt lại độ cao cho đáy chạm mặt đường tại vị trí mới. Dùng mặt đường đã chọn ở frame đó.">
-            <input type="checkbox" checked={autoSnap} onChange={(e) => setAutoSnap(e.target.checked)} /> gr lock
-          </label>
-          {PwCompare && (
-          <button onClick={() => setShowCmp((v) => !v)} aria-pressed={showCmp} style={showCmp ? { fontWeight: 700 } : undefined}
-            title="So sánh cách đo mặt đường cũ với Patchwork++ cho lỗi G (đáy lơ lửng / chìm): tỉ lệ báo theo tầm, ca mơ hồ, ca không đo được, và danh sách frame hai cách kết luận khác nhau.">⚖ So sánh Patchwork++</button>)}
-          </Group>
-        ),
-        '1': (
-          <Group id="1" title={<>QC & cảnh báo</>}>
-          <label title="QC mode: hiện ô ghi chú ở mỗi cột frame (xuất Excel ở tab QC)" style={{ fontWeight: 600 }}><input type="checkbox" checked={qcOn} onChange={(e) => qcStore.setMode(e.target.checked)} /> QC</label>
-          <label title="Cảnh báo box không bao đúng cụm điểm (điểm lọt ra ngoài box) hoặc dưới 6 điểm"><input type="checkbox" checked={warn} onChange={(e) => setWarn(e.target.checked)} /> cảnh báo lệch</label>
-          {([
-            ['lệch', allWarn.misfit, '#a0006e', 'Box không bao đúng cụm điểm (cả track, các frame đã tải point cloud)', true],
-            ['ít điểm', allWarn.sparse, '#a0006e', 'Dưới 6 điểm trong box (cả track, các frame đã tải point cloud)', true],
-            ['⏬ đáy lơ lửng / chìm', allWarn.ground, '#2d5a00', `Đáy box lệch mặt đường quá ngưỡng (cả track, mặt đường đo riêng ở từng frame, trong ${DEFAULT_GROUND.maxRange} m quanh ego)`, true],
-            ['chồng lấn', allWarn.overl, '#b45a00', 'Box chồng lên object khác (xét chéo giữa các ID)', false],
-          ] as [string, number[], string, string, boolean][]).filter(([, fr]) => fr.length > 0).map(([name, fr, color, tip, needsCloud]) => (
-            <span
-              key={name} style={{ color, fontWeight: 600, ...(needsCloud && cloudPartial ? PENDING_STYLE : null) }}
-              title={tip + (needsCloud && cloudPartial ? `. Chưa đủ dữ liệu: mới kiểm ${fitSeries.checked}/${row?.assigned ?? 0} frame có box, các frame còn lại đang tải ngầm` : '') + '. Bấm một đoạn để nhảy tới frame đầu của đoạn.'}
-            >
-              {needsCloud && cloudPartial ? '⏳' : '⚠'} {name} ({fr.length}):{' '}
-              {toRanges(fr).map(([x, y]) => (
-                <button key={x} onClick={() => goFrame(x)} style={{ padding: '0 3px', marginRight: 2, fontWeight: 600, color }}>{x === y ? x : `${x}–${y}`}</button>
-              ))}
-            </span>
-          ))}
-          {(warn || anyMeasured) && cloudPartial && (
-            <span style={{ color: '#666', fontSize: 11, ...PENDING_STYLE }} title="Lệch / ít điểm / đáy chỉ kiểm được ở frame đã tải point cloud; các frame còn lại đang tải ngầm, số liệu tự cập nhật">(đã kiểm {fitSeries.checked}/{row?.assigned ?? 0} frame có box)</span>
-          )}
-          {trackSummary.byKind.map(([kind, fr]) => (
-            <span key={kind} style={{ color: '#a0006e', fontWeight: 600 }} title="Cả track (ký hiệu lỗi đặt ở tab Threshold). Bấm một đoạn để nhảy tới frame đầu của đoạn.">
-              ⚠ {sym(kind)} ({fr.length}):{' '}
-              {toRanges(fr).map(([x, y]) => (
-                <button key={x} onClick={() => goFrame(x)} style={{ padding: '0 3px', marginRight: 2, fontWeight: 600, color: '#a0006e' }}>{x === y ? x : `${x}–${y}`}</button>
-              ))}
+          <Group id="5" title={<>Gợi ý & box xung quanh 5m</>} bg="#f0fbff">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, paddingRight: 8, borderRight: '1px solid #bae6fd' }}>
               <button
-                onClick={() => { ignoreStore.set(fr.map((f) => issueKey(job.id, num, f, kind)), true); setNote(`Đã bỏ qua ${fr.length} cảnh báo ${sym(kind)} của object #${num}.`); }}
-                style={{ padding: '0 3px', fontSize: 10 }} title={`Bỏ qua cả ${fr.length} frame ${kind} của object này (theo lô)`}
-              >✖ bỏ qua tất cả</button>
-            </span>
-          ))}
-          {lateStart && (
-            <span style={{ color: '#7a1f1f', fontWeight: 600 }} title={`Object bắt đầu từ frame ${lateStart.first}, không phải frame đầu job.`}>
-              ⚠ xuất hiện từ frame {lateStart.first}{' '}
-              <button onClick={relocateLate} style={{ padding: '0 4px', fontWeight: 600 }} title="Outside toàn bộ ID này, tạo ID mới: outside tới frame xuất hiện, sau đó sao chép nguyên box. Có hộp xác nhận.">⇢ chuyển sang ID mới</button>
-            </span>
-          )}
-          {outGaps.map((g) => (
-            <span key={g.from} style={{ color: '#7a1f1f', fontWeight: 600 }} title={`Outside liên tục ${g.len} frame (${g.from}–${g.to}) rồi có box lại từ frame ${g.resume}. Từ ${SPLIT_OUTSIDE_FRAMES} frame trở lên nên tách ID (guideline).`}>
-              ⚠ outside {g.len} frame ({g.from}–{g.to}){' '}
+                onClick={acceptSelectedOrAll}
+                disabled={![...sugs.values()].some(Boolean)}
+                style={{ fontWeight: 700, background: [...sugs.values()].some(Boolean) ? '#c9f3ff' : undefined }}
+                title={hint('suggest.accept', 'Áp box gợi ý (nét đứt xanh lơ) cho frame đang chọn; nếu chưa chọn frame thì cho mọi frame có gợi ý trong cửa sổ.')}
+              >✔ Chấp nhận{[...sugs.entries()].filter(([f, s]) => s && frames.includes(f)).length ? ` · ${[...sugs.entries()].filter(([f, s]) => s && frames.includes(f)).length}` : ''}</button>
               <button
-                onClick={() => splitAt(g)}
-                style={{ padding: '0 4px', fontWeight: 600 }}
-                title={`Tách ID: phần từ frame ${g.resume} thành object MỚI (nằm cuối danh sách, chưa lên CVAT cho tới khi upload); object #${num} giữ phần trước và outside có keyframe tới cuối job. Có hộp xác nhận, hoàn tác bằng cách không upload nháp.`}
-              >✂ tách ID từ frame {g.resume}</button>
+                onClick={ignoreSelectedOrAll}
+                disabled={![...sugs.values()].some(Boolean)}
+                title={hint('suggest.ignore', 'Bỏ qua gợi ý (nét đứt xanh lơ) của frame đang chọn; nếu chưa chọn frame thì của mọi frame có gợi ý trong cửa sổ.')}
+              >✖ Bỏ qua</button>
+              <label title="sg size = gợi ý kích thước box: khi box lệch cụm điểm, đề xuất box mới (nét đứt xanh lơ, nút ✔ nhận) kèm cảnh báo ⚠ lệch. Tắt: không có gợi ý và không có cảnh báo lệch (⚠ ít điểm vẫn hiện)." style={{ fontWeight: 600 }}>
+                <input type="checkbox" checked={prefs.suggest} onChange={(e) => updatePrefs({ ...prefs, suggest: e.target.checked })} /> sg size
+              </label>
             </span>
-          ))}
-          {trackSummary.far.length > 0 && (
-            <span style={{ color: '#a05a00', fontWeight: 600 }} title="Cả track. Bấm một đoạn để nhảy tới frame đầu của đoạn.">
-              ⚠ đi xa bất thường ({trackSummary.far.length}):{' '}
-              {toRanges(trackSummary.far).map(([x, y]) => (
-                <button key={x} onClick={() => goFrame(x)} style={{ padding: '0 3px', marginRight: 2, fontWeight: 600, color: '#a05a00' }}>{x === y ? x : `${x}–${y}`}</button>
-              ))}
-              <button
-                onClick={() => { ignoreStore.set(trackSummary.far.map((f) => motionKey(job.id, num, f)), true); setNote(`Đã bỏ qua ${trackSummary.far.length} cảnh báo đi xa của object #${num}.`); }}
-                style={{ padding: '0 3px', fontSize: 10 }} title="Bỏ qua cả các frame này của object (theo lô)"
-              >✖ bỏ qua tất cả</button>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <label title="Hiện khung 3D kèm nhãn #ID + z đáy của các box xung quanh trong bán kính 5 m trên 3 view Trên / Bên / Trước (kéo sửa trực tiếp được trên view).">
+                <input type="checkbox" checked={prefs.gnearby} onChange={(e) => updatePrefs({ ...prefs, gnearby: e.target.checked })} /> box quanh 5m
+              </label>
+              <label title="Ẩn các điểm point cloud cao trên 3 m (z > 3 m trong toạ độ thế giới, z = 0 là mặt đường ego) trên cả 3 view để đỡ vướng tán cây, biển báo, mái che phía trên.">
+                <input type="checkbox" checked={prefs.hideHigh} onChange={(e) => updatePrefs({ ...prefs, hideHigh: e.target.checked })} /> bỏ điểm &gt; 3m
+              </label>
+              <label title="Cho box nghiêng (roll / pitch): kéo tay nắm xoay hoặc giữ Alt rồi kéo ở view Bên (pitch) / view Trước (roll), và Ground snap nghiêng box song song mặt đường dốc. Tắt: Alt+kéo ở các view này chỉ xoay yaw và Ground snap chỉ dời z.">
+                <input type="checkbox" checked={prefs.tilt} onChange={(e) => updatePrefs({ ...prefs, tilt: e.target.checked })} /> nghiêng
+              </label>
             </span>
-          )}
-          </Group>
-        ),
-        '6': (
-          <Group id="6" title={<>Object & cửa sổ</>}>
-          <span>
-            <IdBox value={num} max={max} onCommit={pickId} />{' '}
-            <button disabled={!canBack} onClick={goBack} title={hint('obj.back', canBack ? `Về object #${back!.num} vừa xem (cửa sổ từ frame ${back!.at})` : 'Về object xem trước đó (chưa có)')}>↶</button>
-          </span>
-          <span>
-            <label title={`Reflection mode cho riêng object #${num}: dựng box ảo đối xứng với box qua mặt phản chiếu (mặc định mặt dưới box) và gộp điểm phản chiếu vào box chính để hình vật nét hơn. Bật thì có tab Ref cạnh tab Batch Review.`} style={{ fontWeight: 600 }}>
-              <input type="checkbox" checked={refS.on} onChange={(e) => refStore.set(job.id, num, { on: e.target.checked })} /> ref mode
-            </label>
-            {refS.on && <button onClick={() => onOpenRef?.(selFrame ?? cols.find((c) => c.st.cuboid)?.f)} style={{ marginLeft: 4 }} title="Mở tab Ref ở frame đang chọn (chưa chọn thì frame đầu có box của cửa sổ)">Mở tab Ref</button>}
-          </span>
-          <span>
-            <button disabled={k === 0} onClick={() => setK(0)} title={hint('win.first', 'Về cửa sổ đầu tiên')}>|◀</button>{' '}
-            <button disabled={k === 0} onClick={() => setK(k - 1)} title={hint('win.prev', 'Cửa sổ frame trước')}>◀</button>{' '}
-            <span style={{ display: 'inline-block', minWidth: '6.5em', textAlign: 'center', fontVariantNumeric: 'tabular-nums' }}>Cửa sổ {k + 1}/{nWin}</span>{' '}
-            <button disabled={k >= nWin - 1} onClick={() => setK(k + 1)} title={hint('win.next', 'Cửa sổ frame sau')}>▶</button>{' '}
-            <button disabled={k >= nWin - 1} onClick={() => setK(nWin - 1)} title={hint('win.last', 'Tới cửa sổ cuối cùng')}>▶|</button>
-          </span>
-          <span title="Cửa sổ đang hiện. Nhập a: bắt đầu cửa sổ từ frame a, b tự thành a + số frame - 1 (mặc định 6 frame). Sửa b: đổi số frame hiển thị (b - a + 1). Enter để áp dụng.">
-            Cửa sổ hiện{' '}
-            <input value={winA} onChange={(e) => setWinA(e.target.value.replace(/\D/g, ''))} onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} onBlur={commitA} onFocus={(e) => e.target.select()} size={3} style={{ width: 44 }} /> →{' '}
-            <input value={winB} onChange={(e) => setWinB(e.target.value.replace(/\D/g, ''))} onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} onBlur={commitB} onFocus={(e) => e.target.select()} size={3} style={{ width: 44 }} />{' '}
-            <span style={{ display: 'inline-block', minWidth: '4.6em', fontVariantNumeric: 'tabular-nums' }}>({frames.length} frame)</span>{' '}
-            <label><input type="checkbox" checked={prefs.keyOnly} onChange={(e) => updatePrefs({ ...prefs, keyOnly: e.target.checked })} /> chỉ keyframe</label>
-            {viewFrom !== '' && <button style={{ marginLeft: 4 }} onClick={() => { forceFirst.current = true; setViewFrom(''); }} title={hint('win.fromStart', 'Quay về đầu job')}>⟲ từ đầu</button>}
-          </span>
-          </Group>
-        ),
-        '2': (
-          <Group id="2" title={<>Hiển thị</>}>
-          <div style={DISPLAY_LINE}>
-          <span>
-            Zoom <button onClick={() => zoomBy(1 / 1.25)} title={hint('zoom.out', 'Thu nhỏ')}>−</button> <b>{Math.round(zoom * 100)}%</b>{' '}
-            <button onClick={() => zoomBy(1.25)} title={hint('zoom.in', 'Phóng to')}>+</button> <button onClick={() => { setZoom(1); setPan(NO_PAN); }} title={hint('zoom.reset', 'Zoom 100% và đưa box về giữa ô')}>Vừa object</button>{' '}
-            <button onClick={() => setPan(NO_PAN)} disabled={!panned} style={panned ? { fontWeight: 700, color: '#a16207' } : undefined} title={hint('view.center', 'Đưa khung nhìn về giữa box (đang dời bằng chuột phải). Giữ chuột phải trên ô rồi kéo để dời khung nhìn.')}>⌖ Về giữa</button>
-          </span>
-          <span>
-            Cỡ ô{' '}
-            <label><input type="checkbox" checked={prefs.auto} onChange={(e) => updatePrefs({ ...prefs, auto: e.target.checked })} /> tự khớp màn hình</label>{' '}
-            <Slider width={90} min={CELL_MIN} max={CELL_MAX} step={10} value={size} def={200} unit="px" disabled={prefs.auto} onChange={(v) => updatePrefs({ ...prefs, auto: false, size: v })} />
-          </span>
-          <span title="Khoảng cách giữa các cột frame (4–80 px)">
-            Khoảng cách{' '}
-            <Slider width={90} min={4} max={80} step={2} value={prefs.gap} def={28} unit="px" onChange={(v) => updatePrefs({ ...prefs, gap: v })} />
-          </span>
-          <span title="Độ dày lát cắt ở view Bên / Trước = nửa bề rộng box + biên này. Giảm để bớt tường và vật ở xa hai bên.">
-            Lát cắt +{' '}
-            <Slider width={90} min={0} max={3} step={0.1} value={prefs.slabMargin} def={0.5} unit="m" decimals={1} onChange={(v) => updatePrefs({ ...prefs, slabMargin: v })} />
-          </span>
-          </div>
-          <div style={DISPLAY_LINE}>
-          <span title="Kiểu vẽ point cloud ở mọi ô: cỡ điểm, độ đậm (thấp thì điểm mờ, chỗ điểm dày vẫn đậm) và màu (theo độ cao, hoặc một màu chọn từ bảng màu). Điểm lọt ra ngoài box vẫn tô hồng, điểm ref vẫn tím.">
-            Điểm: cỡ{' '}
-            <Slider width={90} min={0.5} max={4} step={0.1} value={prefs.ptSize} def={1} unit="×" decimals={1} onChange={(v) => updatePrefs({ ...prefs, ptSize: v })} />{' '}
-            độ đậm{' '}
-            <Slider width={90} min={10} max={100} step={5} value={Math.round(prefs.ptAlpha * 100)} def={100} unit="%" onChange={(v) => updatePrefs({ ...prefs, ptAlpha: v / 100 })} />
-          </span>
-          <label title="Cho box nghiêng (roll / pitch): giữ Alt rồi kéo ở view Bên (pitch) / view Trước (roll), và Ground snap nghiêng box song song mặt đường dốc. Tắt: Alt+kéo ở các view này chỉ xoay yaw và Ground snap chỉ dời z."><input type="checkbox" checked={prefs.tilt} onChange={(e) => updatePrefs({ ...prefs, tilt: e.target.checked })} /> nghiêng theo mặt đường</label>
-          </div>
           </Group>
         ),
       }} />
@@ -1748,8 +2012,247 @@ export function BatchReview({ drift, onSplit, onFocusFrame, job, ann, rows, sele
           );
         })()}
       </details>
+      {/* THANH CÔNG CỤ NHANH NỔI BẬT NGAY TRÊN CÁC CỘT FRAME: Mở bảng tích chọn =z nhiều box, danh sách frame lệch z 5m, bật/tắt box quanh 5m */}
+      {(() => {
+        const winNearNums = [...new Set(frames.flatMap((f) => (nearbyAt.get(f) ?? []).map((b) => b.num)))].sort((a, b) => a - b);
+        const candNums = showAllInAlign
+          ? rows.map((r) => r.num)
+          : [num, ...winNearNums.filter((n) => n !== num)];
+        const effBase = candNums.includes(alignBaseNum) ? alignBaseNum : num;
+        const validPicked = [...alignPicked].filter((n) => n !== effBase);
+        const toggleBarModal = () => {
+          if (!showAlignModal) {
+            setAlignBaseNum(num);
+            setAlignPicked(new Set(winNearNums.filter((n) => n !== num)));
+          }
+          setShowAlignModal((v) => !v);
+        };
+        const switchBase = (nextBase: number) => {
+          setAlignBaseNum(nextBase);
+          setAlignPicked((prev) => {
+            const next = new Set(prev);
+            next.delete(nextBase);
+            if (effBase !== nextBase) next.add(effBase);
+            return next;
+          });
+        };
+        const togglePick = (n: number) => {
+          if (n === effBase) return;
+          setAlignPicked((prev) => {
+            const next = new Set(prev);
+            if (next.has(n)) next.delete(n); else next.add(n);
+            return next;
+          });
+        };
+        const refFrameNow = selFrame ?? frames[0] ?? start;
+        const baseCubAtRef = ann.tracks[effBase - 1] ? stateAt(ann.tracks[effBase - 1]!, refFrameNow).cuboid : null;
+        const baseBotAtRef = baseCubAtRef ? baseCubAtRef.z - baseCubAtRef.sz / 2 : null;
+        return (
+          <div style={{ marginBottom: 8, background: '#eff6ff', border: '2px solid #60a5fa', borderRadius: 6, padding: '6px 10px' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 14px' }}>
+              <b style={{ color: '#1e3a8a', fontSize: 13 }}>📐 Box xung quanh 5m & Căn =z:</b>
+              {onAlignZ && (
+                <button
+                  onClick={toggleBarModal}
+                  style={{ fontWeight: 700, padding: '3px 10px', fontSize: 12, borderRadius: 4, border: '1px solid #1d4ed8', background: showAlignModal ? '#1e3a8a' : '#2563eb', color: '#fff', cursor: 'pointer' }}
+                  title="Mở bảng tích chọn 1 box làm gốc (◉) và tích nhiều box (☑) để căn đáy z bằng nhau"
+                >
+                  {showAlignModal ? '▾ Đóng bảng tích chọn =z' : `☑ Mở bảng tích chọn =z nhiều box (${winNearNums.length} box quanh 5m)`}
+                </button>
+              )}
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontWeight: 600, background: '#fff', padding: '2px 8px', borderRadius: 4, border: '1px solid #93c5fd', cursor: 'pointer' }}>
+                <input type="checkbox" checked={prefs.gnearby} onChange={(e) => updatePrefs({ ...prefs, gnearby: e.target.checked })} /> Hiện box quanh 5m trên view
+              </label>
+              {allWarn.znear.length > 0 ? (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', background: '#fef3c7', border: '1px solid #f59e0b', padding: '2px 8px', borderRadius: 4, color: '#92400e', fontWeight: 700 }}>
+                  ⚠ Lệch z 5m ({allWarn.znear.length} frame — bấm để nhảy tới):
+                  {toRanges(allWarn.znear).map(([x, y]) => (
+                    <button
+                      key={x}
+                      onClick={() => goFrame(x)}
+                      style={{ padding: '1px 6px', fontWeight: 700, background: '#fff', color: '#b45309', border: '1px solid #f59e0b', borderRadius: 3, cursor: 'pointer' }}
+                    >
+                      {x === y ? x : `${x}–${y}`}
+                    </button>
+                  ))}
+                </span>
+              ) : (
+                <span style={{ color: '#15803d', fontWeight: 600, fontSize: 12 }}>✓ Không có frame nào lệch z quá 10 cm so với box quanh 5m</span>
+              )}
+              <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 6 }}>
+                <button onClick={flipRange180} style={{ fontWeight: 600 }} title="Xoay 180° cho các keyframe trong Phạm vi">↻ 180° phạm vi</button>
+                <button onClick={flipTrack180} style={{ fontWeight: 600 }} title={`Xoay 180° cho toàn bộ keyframe của object #${num}`}>↻ 180° cả track</button>
+              </span>
+            </div>
+            {showAlignModal && onAlignZ && (
+              <div style={{ marginTop: 8, background: '#ffffff', border: '1px solid #93c5fd', borderRadius: 6, padding: 10 }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 8 }}>
+                  <b style={{ color: '#1e3a8a' }}>Chấm chọn 1 box làm Gốc (◉) và tích các box (☑) muốn căn đáy z bằng gốc:</b>
+                  <button
+                    onClick={() => setAlignPicked(new Set(winNearNums.filter((n) => n !== effBase)))}
+                    style={{ fontWeight: 600, padding: '2px 8px' }}
+                  >☑ Tích hết quanh 5m ({winNearNums.filter((n) => n !== effBase).length})</button>
+                  <button
+                    onClick={() => setAlignPicked(new Set(candNums.filter((n) => n !== effBase)))}
+                    style={{ padding: '2px 8px' }}
+                  >☑ Tích tất cả</button>
+                  <button
+                    onClick={() => setAlignPicked(new Set())}
+                    disabled={validPicked.length === 0}
+                    style={{ padding: '2px 8px' }}
+                  >☐ Bỏ tích</button>
+                  <label style={{ marginLeft: 'auto', fontSize: 12, fontWeight: 600 }}>
+                    <input type="checkbox" checked={showAllInAlign} onChange={(e) => setShowAllInAlign(e.target.checked)} /> Hiện mọi ID của job ({rows.length} object)
+                  </label>
+                </div>
+                {(() => {
+                  const refPc = pointClouds.peek(refFrameNow);
+                  const modalRows = candNums.map((n) => {
+                    const isBase = n === effBase;
+                    const isChecked = !isBase && alignPicked.has(n);
+                    const rObj = rows.find((r) => r.num === n);
+                    const cubAtRef = ann.tracks[n - 1] ? stateAt(ann.tracks[n - 1]!, refFrameNow).cuboid : null;
+                    const botAtRef = cubAtRef ? cubAtRef.z - cubAtRef.sz / 2 : null;
+                    const distAtRef = cubAtRef && baseCubAtRef ? Math.hypot(cubAtRef.x - baseCubAtRef.x, cubAtRef.y - baseCubAtRef.y) : null;
+                    const dzCm = botAtRef !== null && baseBotAtRef !== null ? Math.round((botAtRef - baseBotAtRef) * 100) : null;
+                    const pt = refPc && cubAtRef && baseBotAtRef !== null
+                      ? evalAlignBottomZPoints(refPc, cubAtRef, baseBotAtRef)
+                      : null;
+                    return { n, isBase, isChecked, rObj, botAtRef, distAtRef, dzCm, pt };
+                  });
+                  const modalMoveWarns = modalRows.filter((x) => x.isChecked && x.pt?.warnMove);
+                  const modalSuggestResize = modalMoveWarns.some((x) => x.pt?.suggestResize);
+                  return (
+                    <>
+                      <div style={{ maxHeight: 220, overflowY: 'auto', border: '1px solid #cbd5e1', borderRadius: 4 }}>
+                        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>
+                          <thead>
+                            <tr style={{ position: 'sticky', top: 0, background: '#f1f5f9', borderBottom: '1px solid #cbd5e1', textAlign: 'left' }}>
+                              <th style={{ padding: '4px 8px', textAlign: 'center', width: 54 }}>◉ Gốc</th>
+                              <th style={{ padding: '4px 8px', textAlign: 'center', width: 54 }}>☑ =z</th>
+                              <th style={{ padding: '4px 8px' }}>Object</th>
+                              <th style={{ padding: '4px 8px' }}>Nhãn</th>
+                              <th style={{ padding: '4px 8px', textAlign: 'right' }}>z đáy (frame {refFrameNow})</th>
+                              <th style={{ padding: '4px 8px', textAlign: 'right' }}>Chênh với gốc</th>
+                              <th style={{ padding: '4px 8px', textAlign: 'right' }}>Khoảng cách</th>
+                              <th style={{ padding: '4px 8px', textAlign: 'right' }} title="Kiểm tra số điểm trong box ở frame đang xét: hiện tại → sau khi dời box (không chỉnh chiều cao). Nếu mất điểm sẽ báo ⚠ kèm số điểm nếu tăng chiều cao (↕).">Point (dời / ↕)</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {modalRows.map(({ n, isBase, isChecked, rObj, botAtRef, distAtRef, dzCm, pt }) => (
+                              <tr
+                                key={n}
+                                onClick={() => (isBase ? undefined : togglePick(n))}
+                                style={{ borderBottom: '1px solid #e2e8f0', background: isBase ? '#bae6fd' : isChecked ? '#dcfce7' : undefined, cursor: isBase ? 'default' : 'pointer' }}
+                              >
+                                <td style={{ textAlign: 'center', padding: '4px 8px' }} onClick={(e) => { e.stopPropagation(); switchBase(n); }}>
+                                  <input type="radio" name="cvla-inline-zbase" checked={isBase} onChange={() => switchBase(n)} style={{ cursor: 'pointer', width: 15, height: 15 }} />
+                                </td>
+                                <td style={{ textAlign: 'center', padding: '4px 8px' }} onClick={(e) => { e.stopPropagation(); togglePick(n); }}>
+                                  <input type="checkbox" disabled={isBase} checked={isChecked} onChange={() => togglePick(n)} style={{ cursor: isBase ? 'not-allowed' : 'pointer', width: 15, height: 15 }} />
+                                </td>
+                                <td style={{ padding: '4px 8px', fontWeight: 700 }}>
+                                  #{n}{n === num ? ' (đang mở)' : winNearNums.includes(n) ? <span style={{ color: '#0369a1', fontWeight: 600 }}> · quanh 5m</span> : null}
+                                </td>
+                                <td style={{ padding: '4px 8px' }}>{rObj?.label ?? '—'}</td>
+                                <td style={{ padding: '4px 8px', textAlign: 'right', fontWeight: isBase ? 700 : 400 }}>
+                                  {botAtRef !== null ? `${botAtRef.toFixed(2)} m` : '—'}
+                                </td>
+                                <td style={{ padding: '4px 8px', textAlign: 'right', fontWeight: 600, color: isBase ? '#0369a1' : dzCm !== null && Math.abs(dzCm) > 10 ? '#b45309' : '#64748b' }}>
+                                  {isBase ? 'BOX GỐC' : dzCm !== null ? `${dzCm >= 0 ? '+' : '−'}${Math.abs(dzCm)} cm` : '—'}
+                                </td>
+                                <td style={{ padding: '4px 8px', textAlign: 'right', color: '#475569' }}>
+                                  {isBase ? '0.0 m' : distAtRef !== null ? `${distAtRef.toFixed(1)} m` : '—'}
+                                </td>
+                                <td
+                                  style={{ padding: '4px 8px', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: pt?.warnMove ? 700 : 400, color: isBase ? '#0369a1' : pt?.warnMove ? '#b91c1c' : '#334155' }}
+                                  title={pt ? (isBase
+                                    ? `Box gốc đang có ${pt.cur} điểm ở frame ${refFrameNow}`
+                                    : `Frame ${refFrameNow}: hiện tại ${pt.cur} điểm · Dời box (không chỉnh chiều cao): ${pt.afterMove} điểm · Tăng chiều cao (↕): ${pt.afterResize} điểm`) : 'Point cloud frame này chưa tải'}
+                                >
+                                  {!pt ? '—' : isBase ? `${pt.cur} pt` : (
+                                    <>
+                                      {pt.cur}→{pt.afterMove} pt
+                                      {pt.warnMove && <span style={{ color: '#7c3aed', marginLeft: 4 }}>{pt.suggestResize ? `⚠ ↕:${pt.afterResize}` : '⚠ mất điểm'}</span>}
+                                    </>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      {modalMoveWarns.length > 0 && (
+                        <div style={{ marginTop: 6, padding: '5px 8px', borderRadius: 4, background: '#fef2f2', border: '1px solid #fca5a5', color: '#991b1b', fontSize: 12 }}>
+                          ⚠ Ở frame {refFrameNow}, <b>Căn =z (không chỉnh chiều cao)</b> làm mất điểm ở{' '}
+                          {modalMoveWarns.map((x) => `#${x.n} (${x.pt!.cur}→${x.pt!.afterMove} pt${x.pt!.suggestResize ? `, ↕:${x.pt!.afterResize} pt` : ''})`).join(', ')}
+                          {modalSuggestResize ? ' — nên dùng "↕ Tăng chiều cao =z" bên dưới!' : '.'}
+                        </div>
+                      )}
+                      <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: 'flex-end', alignItems: 'center' }}>
+                          <span style={{ marginRight: 'auto', fontSize: 12, color: '#1e3a8a' }}>
+                            Đang chọn Gốc: <b>#{effBase}</b> · Đã tích: <b>{validPicked.length}</b> box
+                          </span>
+                          <button
+                            disabled={validPicked.length === 0}
+                            onClick={() => {
+                              const f0 = frames[0], f1 = frames[frames.length - 1];
+                              if (f0 !== undefined && f1 !== undefined) onAlignZ(effBase, validPicked.map((n) => clientIdOf(ann.tracks, n)).join(','), `${f0}-${f1}`, 'move');
+                            }}
+                            style={{ fontWeight: 700, padding: '4px 10px' }}
+                            title="Dời cả box (giữ nguyên chiều cao) để đáy bằng đáy gốc ở các frame trong cửa sổ hiện tại"
+                          >✔ Căn =z ở Cửa sổ ({frames[0]}–{frames[frames.length - 1]})</button>
+                          <button
+                            disabled={validPicked.length === 0}
+                            onClick={() => onAlignZ(effBase, validPicked.map((n) => clientIdOf(ann.tracks, n)).join(','), `${rangeFrom}-${rangeTo}`, 'move')}
+                            style={{ fontWeight: 700, padding: '4px 10px' }}
+                            title="Dời cả box (giữ nguyên chiều cao) để đáy bằng đáy gốc trong Phạm vi"
+                          >✔ Căn =z theo Phạm vi ({rangeFrom}–{rangeTo})</button>
+                          <button
+                            disabled={validPicked.length === 0}
+                            onClick={() => onAlignZ(effBase, validPicked.map((n) => clientIdOf(ann.tracks, n)).join(','), 'all', 'move')}
+                            style={{ fontWeight: 700, padding: '4px 12px', background: validPicked.length ? '#16a34a' : undefined, color: validPicked.length ? '#fff' : undefined, borderRadius: 4, border: validPicked.length ? '1px solid #15803d' : undefined }}
+                            title="Dời cả box (giữ nguyên chiều cao) để đáy bằng đáy gốc trên cả track"
+                          >✔ Căn =z trên Cả Track</button>
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: 'flex-end', alignItems: 'center' }}>
+                          <span style={{ marginRight: 'auto', fontSize: 11, color: '#5b21b6', fontWeight: 600 }}>
+                            ↕ Tăng chiều cao =z (giữ nguyên mặt trên, kéo đáy khớp gốc #{effBase}){modalSuggestResize ? ' · ★ Gợi ý' : ''}:
+                          </span>
+                          <button
+                            disabled={validPicked.length === 0}
+                            onClick={() => {
+                              const f0 = frames[0], f1 = frames[frames.length - 1];
+                              if (f0 !== undefined && f1 !== undefined) onAlignZ(effBase, validPicked.map((n) => clientIdOf(ann.tracks, n)).join(','), `${f0}-${f1}`, 'resize');
+                            }}
+                            style={{ fontWeight: 700, padding: '4px 10px', borderColor: validPicked.length ? '#8b5cf6' : undefined, color: validPicked.length ? '#5b21b6' : undefined }}
+                            title="Thay vì dời box, giữ mặt trên và tăng/điều chỉnh chiều cao (sz) để đáy chạm đáy gốc ở cửa sổ hiện tại"
+                          >↕ Tăng chiều cao ở Cửa sổ ({frames[0]}–{frames[frames.length - 1]})</button>
+                          <button
+                            disabled={validPicked.length === 0}
+                            onClick={() => onAlignZ(effBase, validPicked.map((n) => clientIdOf(ann.tracks, n)).join(','), `${rangeFrom}-${rangeTo}`, 'resize')}
+                            style={{ fontWeight: 700, padding: '4px 10px', borderColor: validPicked.length ? '#8b5cf6' : undefined, color: validPicked.length ? '#5b21b6' : undefined }}
+                            title="Thay vì dời box, giữ mặt trên và tăng/điều chỉnh chiều cao (sz) để đáy chạm đáy gốc trong Phạm vi"
+                          >↕ Tăng chiều cao theo Phạm vi ({rangeFrom}–{rangeTo})</button>
+                          <button
+                            disabled={validPicked.length === 0}
+                            onClick={() => onAlignZ(effBase, validPicked.map((n) => clientIdOf(ann.tracks, n)).join(','), 'all', 'resize')}
+                            style={{ fontWeight: 700, padding: '4px 12px', background: validPicked.length ? '#7c3aed' : undefined, color: validPicked.length ? '#fff' : undefined, borderRadius: 4, border: validPicked.length ? (modalSuggestResize ? '2px solid #4c1d95' : '1px solid #6d28d9') : undefined }}
+                            title="Thay vì dời box, giữ mặt trên và tăng/điều chỉnh chiều cao (sz) để đáy chạm đáy gốc trên cả track"
+                          >↕ Tăng chiều cao trên Cả Track</button>
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+            )}
+          </div>
+        );
+      })()}
       <div style={{ fontSize: 11, color: '#666', marginBottom: 4 }}>
-        Mẹo thao tác <Help text={`phím tắt khoá KF / outside / ground snap / chấp nhận / bỏ qua gợi ý (${['kf.toggle', 'outside.from', 'ground.snap', 'suggest.accept', 'suggest.ignore'].map((id) => keyOf(id) ?? 'chưa gán').join(' / ')}) tác dụng lên cột frame đang trỏ chuột (viền xanh) · rê chuột lên nút để xem phím tắt, đổi phím ở tab "Phím tắt" · cuộn chuột trên ô để zoom mọi frame · giữ chuột phải rồi kéo để dời khung nhìn (mọi frame cùng dời), nút ⌖ Về giữa để đưa về giữa ·` + " kéo trong box để dời, kéo cạnh để đổi kích thước, kéo chấm trắng ngắn ở đầu mũi tên (view Trên) hoặc GIỮ ALT rồi kéo để xoay (view Trên: yaw · view Bên: pitch · view Trước: roll, nếu bật \"nghiêng theo mặt đường\") · sửa frame nào thì frame đó thành keyframe"} />
+        Mẹo thao tác <Help text={`phím tắt khoá KF / outside / ground snap / chấp nhận / bỏ qua gợi ý (${['kf.toggle', 'outside.from', 'ground.snap', 'suggest.accept', 'suggest.ignore'].map((id) => keyOf(id) ?? 'chưa gán').join(' / ')}) tác dụng lên cột frame đang trỏ chuột (viền xanh) · rê chuột lên nút để xem phím tắt, đổi phím ở tab "Phím tắt" · cuộn chuột trên ô để zoom mọi frame · giữ chuột phải rồi kéo để dời khung nhìn (mọi frame cùng dời), nút ⌖ Về giữa để đưa về giữa ·` + " kéo trong box để dời, kéo cạnh để đổi kích thước, kéo chấm trắng tay nắm xoay (view Trên: yaw · view Bên: pitch · view Trước: roll, nếu bật \"nghiêng theo mặt đường\") hoặc GIỮ ALT rồi kéo để xoay · sửa frame nào thì frame đó thành keyframe"} />
       </div>
       <div style={{ display: 'flex', gap: prefs.gap, overflowX: 'auto', justifyContent: 'safe center', padding: '2px 4px 6px' }}>
         {cols.map((c) => colEl(c, String(c.f), size, { onBelow: !refS.on && !refS.dismissed ? reportBelow : undefined }))}

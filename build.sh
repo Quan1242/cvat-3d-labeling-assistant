@@ -137,6 +137,9 @@ npm run build || { echo "Build failed." >&2; exit 1; }
 
 echo
 echo "Build done, version $(version) -> $(pwd)/dist. Edge: edge://extensions -> Reload."
+if [ ! -f setting.json ]; then
+    echo "WARNING: setting.json not found in $(pwd). Rules/threshold settings will be empty; import one in the extension's Threshold tab." >&2
+fi
 
 if [ "$RUN" = "1" ]; then
     for b in google-chrome google-chrome-stable chromium chromium-browser microsoft-edge; do

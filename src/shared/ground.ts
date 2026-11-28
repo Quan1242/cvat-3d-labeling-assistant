@@ -255,9 +255,147 @@ function pwResult(
   };
 }
 
-/** Ba nguồn mặt đường chọn được cho từng frame: đo riêng quanh object, mặt đường ego (z = 0), mặt đường Patchwork++. */
-export type GroundKind = 'measured' | 'ego' | 'pw';
-export const GROUND_KINDS: readonly GroundKind[] = ['measured', 'ego', 'pw'];
+/** Bốn nguồn mặt đường chọn được cho từng frame: đo riêng quanh object, mặt đường ego (z = 0), mặt đường Patchwork++, cao độ đáy các box xung quanh. */
+export type GroundKind = 'measured' | 'ego' | 'pw' | 'nearby';
+export const GROUND_KINDS: readonly GroundKind[] = ['measured', 'ego', 'pw', 'nearby'];
+
+/** Một box xung quanh ở cùng frame, dùng để hiển thị và tham chiếu cao độ đáy (z − sz / 2). */
+export interface NearbyBox {
+  num: number;     // số thứ tự object (1-based)
+  dist: number;    // khoảng cách ngang (xy) giữa tâm hai box (m)
+  bottomZ: number; // cao độ đáy của box lân cận trong hệ ego: z - sz / 2 (m)
+  w: number;       // cao độ đáy của box lân cận so với TÂM box đang xét: bottomZ - target.z (m)
+  z: number;       // z tâm của box lân cận (m)
+  sz: number;      // chiều cao của box lân cận (m)
+}
+
+export const NEARBY_MAX_DIST = 5;
+export const NEARBY_MAX_COUNT = 5;
+export const NEARBY_Z_TOL = 0.10; // m: ngưỡng cảnh báo lệch cao độ đáy so với các box xung quanh trong bán kính 5 m (10 cm)
+
+export interface NearbyZIssue {
+  frame: number;
+  dz: number;          // estBottomZ - myBottomZ (m): âm = box đang cao hơn các box xung quanh, dương = thấp hơn
+  estBottomZ: number;  // cao độ đáy ước lượng từ các box xung quanh 5 m (m)
+  myBottomZ: number;   // cao độ đáy của box đang xét (m)
+  refNum: number;      // ID của box xung quanh gần nhất
+  refDist: number;     // khoảng cách ngang tới box gần nhất (m)
+  refBottomZ: number;  // cao độ đáy của box gần nhất (m)
+}
+
+/**
+ * Quét toàn bộ các track trên dải frame `[start, stop]` để tìm các frame mà đáy box (`z − sz/2`) lệch quá `tol` (m)
+ * so với cao độ đáy của các box xung quanh trong bán kính 5 m. Không tự sửa dữ liệu, chỉ trả danh sách cảnh báo để người dùng tự căn.
+ */
+export function scanAllNearbyZ(
+  tracks: readonly { shapes: { frame: number; outside: boolean; points: number[] }[] }[],
+  stateAtFn: (track: any, frame: number) => { cuboid: { x: number; y: number; z: number; sx: number; sy: number; sz: number } | null },
+  start: number,
+  stop: number,
+  tol: number = NEARBY_Z_TOL,
+): Map<number, NearbyZIssue[]> {
+  const out = new Map<number, NearbyZIssue[]>();
+  for (let f = start; f <= stop; f++) {
+    const active: { num: number; cuboid: { x: number; y: number; z: number; sx: number; sy: number; sz: number } }[] = [];
+    for (let i = 0; i < tracks.length; i++) {
+      const c = stateAtFn(tracks[i]!, f).cuboid;
+      if (c) active.push({ num: i + 1, cuboid: c });
+    }
+    if (active.length < 2) continue;
+    for (const a of active) {
+      const others = active.filter((o) => o.num !== a.num);
+      const nb = findNearbyBoxes(a.cuboid, others, NEARBY_MAX_DIST, NEARBY_MAX_COUNT);
+      if (!nb.length) continue;
+      const g = nearbyGround(nb, a.cuboid.z, a.cuboid.sz);
+      if (!g) continue;
+      if (Math.abs(g.dz) > tol) {
+        const myBottomZ = a.cuboid.z - a.cuboid.sz / 2;
+        const estBottomZ = a.cuboid.z + g.groundW;
+        const first = nb[0]!;
+        const list = out.get(a.num) ?? [];
+        list.push({
+          frame: f,
+          dz: g.dz,
+          estBottomZ,
+          myBottomZ,
+          refNum: first.num,
+          refDist: first.dist,
+          refBottomZ: first.bottomZ,
+        });
+        out.set(a.num, list);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Lấy các box xung quanh gần object đang xét nhất ở cùng frame (trong bán kính `maxDist`, tối đa `maxCount` box,
+ * loại các box lệch độ cao đáy quá `maxDz` so với đáy box đang xét để không lấy nhầm biển báo / vật trên cao).
+ * Sắp xếp từ gần tới xa.
+ */
+export function findNearbyBoxes(
+  target: { x: number; y: number; z: number; sz: number },
+  others: readonly { num: number; cuboid: { x: number; y: number; z: number; sz: number } }[],
+  maxDist: number = NEARBY_MAX_DIST,
+  maxCount: number = NEARBY_MAX_COUNT,
+  maxDz: number = DEFAULT_GROUND.maxShift * 1.5,
+): NearbyBox[] {
+  const targetBottom = target.z - target.sz / 2;
+  const out: NearbyBox[] = [];
+  for (const o of others) {
+    const c = o.cuboid;
+    const dist = Math.hypot(c.x - target.x, c.y - target.y);
+    if (dist > maxDist) continue;
+    const bottomZ = c.z - c.sz / 2;
+    if (Math.abs(bottomZ - targetBottom) > maxDz) continue;
+    out.push({ num: o.num, dist, bottomZ, w: bottomZ - target.z, z: c.z, sz: c.sz });
+  }
+  out.sort((a, b) => a.dist - b.dist || a.num - b.num);
+  return out.slice(0, Math.max(0, maxCount));
+}
+
+/**
+ * Mặt đường ước lượng từ cao độ đáy (z − sz/2) của các box xung quanh gần nhất (ưu tiên box ở gần hơn theo trọng số 1 / max(1, dist)²).
+ * Trả null nếu không có box xung quanh nào hoặc độ dời vượt `cfg.maxShift`.
+ */
+export function nearbyGround(
+  boxes: readonly NearbyBox[],
+  z: number,
+  sz: number,
+  at: { cu: number; cv: number; cw: number } = { cu: 0, cv: 0, cw: 0 },
+  cfg: GroundConfig = DEFAULT_GROUND,
+): GroundResult | null {
+  if (!boxes.length) return null;
+  let used = [...boxes];
+  if (used.length >= 3) {
+    const med = median(used.map((b) => b.bottomZ));
+    const inliers = used.filter((b) => Math.abs(b.bottomZ - med) <= 0.3);
+    if (inliers.length) used = inliers;
+  }
+  let sw = 0, szSum = 0;
+  for (const b of used) {
+    const weight = 1 / Math.max(1, b.dist) ** 2;
+    sw += weight;
+    szSum += weight * b.bottomZ;
+  }
+  const estBottomZ = szSum / sw;
+  const groundW = estBottomZ - z;
+  const c = groundW - at.cw;
+  const dz = c + sz / 2;
+  if (Math.abs(dz) > cfg.maxShift) return null;
+  const rms = Math.sqrt(used.reduce((s, b) => s + (b.bottomZ - estBottomZ) ** 2, 0) / used.length);
+  const minDist = used[0]!.dist;
+  const sigma = Math.hypot(rms, cfg.sigmaFloor) + cfg.sigmaPerMeter * minDist;
+  const confident = true;
+  const exceeds = dz < 0 ? -dz > cfg.floatTol : dz > cfg.sinkTol;
+  const warn = confident && exceeds && Math.abs(dz) > cfg.sigmaK * sigma;
+  return {
+    groundW, dz, sigma, rms, warn, confident, ambiguous: false, pw: 'off',
+    nSectors: used.length, contactW: null, marks: [], n: used.length, flat: true, method: 'plane',
+    slopeDeg: 0, steep: false, plane: { a: 0, b: 0, c }, dzTilt: c + sz / 2,
+  };
+}
 
 /** Mặt đường ego: mặt phẳng Oxy (z = 0 thế giới), ngang trong hệ box (hệ box chỉ xoay theo yaw). `z`: z tâm box ở frame này. Luôn chắc chắn, không bao giờ cảnh báo. */
 export function egoGround(z: number, sz: number, at: { cu: number; cv: number; cw: number } = { cu: 0, cv: 0, cw: 0 }): GroundResult {
@@ -271,12 +409,14 @@ export function egoGround(z: number, sz: number, at: { cu: number; cv: number; c
 
 /**
  * Mặt đường của MỘT nguồn (dùng cho Ground snap / lock khi frame chỉ chọn đúng 1 nguồn): 'measured' = cách đo cũ, không trộn Patchwork++;
- * 'pw' = chỉ mặt phẳng từ điểm Patchwork++ (cần nhãn mặt đất trong `p`); 'ego' = z = 0. `z`: z tâm box (cần cho 'ego').
+ * 'pw' = chỉ mặt phẳng từ điểm Patchwork++ (cần nhãn mặt đất trong `p`); 'nearby' = cao độ đáy các box xung quanh; 'ego' = z = 0. `z`: z tâm box.
  */
 export function groundSnapBy(
   kind: GroundKind, p: LocalPoints, sx: number, sy: number, sz: number, at: { cu: number; cv: number; cw: number; range?: number }, z: number, cfg: GroundConfig = DEFAULT_GROUND,
+  nearby: readonly NearbyBox[] = [],
 ): GroundResult | null {
   if (kind === 'ego') return egoGround(z, sz, at);
+  if (kind === 'nearby') return nearbyGround(nearby, z, sz, at, cfg);
   if (at.range !== undefined && at.range > cfg.maxRange) return null;
   if (kind === 'pw') return pwResult(p, sx, sy, sz, at, cfg, null);
   return groundSnapCore(p, sx, sy, sz, at, { ...cfg, pw: 0 });

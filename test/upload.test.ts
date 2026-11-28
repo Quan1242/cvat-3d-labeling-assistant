@@ -119,6 +119,15 @@ describe('runUpload', () => {
     expect(s.calls).toHaveLength(0);
     expect(s.log).toHaveLength(0);
   });
+  it('force: ghi đè được khi track đã đổi trên server và lưu đúng bản server hiện tại vào nhật ký hoàn nguyên', async () => {
+    const b = base(); const s = fakeServer(b);
+    const req = { ...reqFor(b, edit(b), true), force: true };
+    s.state.tracks[0]!.shapes[0]!.points[1] = 9; // server đã đổi trước đó
+    const r = await runUpload(s.deps, req);
+    expect(r).toMatchObject({ ok: true, stage: 'done', sent: true });
+    expect(s.state.tracks[0]!.shapes[1]!.points[0]).toBe(2.5);
+    expect(s.log[0]!.pre[0]!.shapes[0]!.points[1]).toBe(9); // hoàn nguyên về đúng bản server ngay trước khi ghi đè
+  });
   it('ID đã mất trên server: dừng', async () => {
     const b = base(); const s = fakeServer(b);
     const req = reqFor(b, edit(b), true);

@@ -19,6 +19,15 @@ describe('gợi ý nguồn mặt đường', () => {
     expect(adviseGround({ measured: res(-0.75, { ambiguous: true }), pw: res(-0.7), ego: egoGround(0.75, 1.5) }, agree).kind).toBe('pw');
     expect(adviseGround({ measured: null, pw: res(-0.7, { inconsistent: true }), ego: egoGround(0.75, 1.5) }, agree).kind).toBe('ego');
   });
+  it('không đo được mặt đường (local / Patchwork++) nhưng có box xung quanh thì gợi ý box quanh trước khi về ego', () => {
+    const a = adviseGround({ measured: null, pw: null, nearby: res(-0.72, { n: 2 }), ego: egoGround(0.75, 1.5) }, agree);
+    expect(a.kind).toBe('nearby');
+    expect(a.detail).toContain('box quanh');
+  });
+  it('ưu tiên mặt đường trước: có cả mặt đường (local hoặc Patchwork++) lẫn box xung quanh thì vẫn chọn mặt đường', () => {
+    expect(adviseGround({ measured: res(-0.75), pw: null, nearby: res(-0.72, { n: 3 }), ego: egoGround(0.75, 1.5) }, agree).kind).toBe('measured');
+    expect(adviseGround({ measured: null, pw: res(-0.74, { pw: 'pts' }), nearby: res(-0.72, { n: 3 }), ego: egoGround(0.75, 1.5) }, agree).kind).toBe('pw');
+  });
   it('không nguồn đo nào đủ tin thì chỉ còn ego z=0', () => {
     expect(adviseGround({ measured: null, pw: null, ego: egoGround(0.75, 1.5) }, agree).kind).toBe('ego');
   });

@@ -35,14 +35,14 @@ import { ShiftBadge, ShiftBanner } from './ShiftBar';
 import { dropSupported, findDrift } from '../shared/drift';
 import { fitReportAt } from '../shared/fit';
 import { loadPass, savePass, sigOf, type PassEntry } from './passStore';
-import { DEFAULT_GROUND } from '../shared/ground';
+import { DEFAULT_GROUND, NEARBY_MAX_DIST, scanAllNearbyZ, type NearbyZIssue } from '../shared/ground';
 import { findLateStart, relocateLateStart, splitTrack } from '../shared/splitId';
 import { DeleteDialog } from './DeleteDialog';
 import { madeStore, useMadeIds } from './madeStore';
 import { deletableIds, lockStore, useLockedIds } from './lockStore';
 import { defaultDyn, dynClassStore, useDynClasses, useDynRules } from './dynClassStore';
 import { resolveDyn } from '../shared/dynrule';
-import { ATTRS_OF, SIZE_SYNC, trackIssues } from '../shared/qcrules';
+import { ATTRS_OF, classKey, SIZE_SYNC, trackIssues } from '../shared/qcrules';
 import { ShiftPanel } from './ShiftPanel';
 import { attrKey, ignoreStore, issueKey, motionKey, overlapKey, shiftStore, useIgnored, useShifts } from './shiftStore';
 import { getAttr, parseLabelSpecs } from '../shared/attributes';
@@ -51,7 +51,7 @@ import { fmtDuration, shiftName, computeKpi } from '../shared/shift';
 import { emitAction, isCapturing, useKeymap } from './actions';
 import { ObjectTable, type ObjFlags } from './ObjectTable';
 import { motionJump } from '../shared/motion';
-import { setOutsideRange } from '../shared/keyframes';
+import { alignTrackBottomZ, evalAlignBottomZPoints, rotateKeyframes180, setOutsideRange, type AlignZMode } from '../shared/keyframes';
 import { setAttrFrom, setAttrStatic } from '../shared/attributes';
 import { STYLE } from './styles';
 import { Notice } from './Notice';
@@ -503,6 +503,11 @@ export function App() {
     return m;
   }, [overlaps]);
   const overlapPairs = useMemo(() => groupPairs(overlaps), [overlaps]);
+  // Quét tự động 1 lượt toàn bộ job: phát hiện các object & frame có đáy z lệch quá 10 cm so với các box xung quanh trong bán kính 5 m.
+  const nearbyZMap = useMemo<Map<number, NearbyZIssue[]>>(
+    () => (data && work ? scanAllNearbyZ(work.tracks, stateAt, data.job.start_frame, data.job.stop_frame) : new Map()),
+    [data, work],
+  );
   const madeIds = useMadeIds(data?.job.id ?? 0);
   const lockedIds = useLockedIds(data?.job.id ?? 0);
   const deletable = useMemo(() => deletableIds(madeIds, lockedIds, (data?.ann.tracks ?? []).map((t) => t.id).filter((x): x is number => typeof x === 'number')), [madeIds, lockedIds, data]);
@@ -768,6 +773,7 @@ Mất khoảng 1–5 phút (hàng trăm MB); số liệu đã tính vẫn giữ.
       ...sparse.map((frame) => ({ frame, kind: 'sparse' })),
       ...(drift.get(num) ?? []).map((x) => ({ frame: x.f, kind: 'drift' })),
       ...overlaps.filter((o) => o.a === num || o.b === num).map((o) => ({ frame: o.frame, kind: 'overlap' })),
+      ...(nearbyZMap.get(num) ?? []).map((z) => ({ frame: z.frame, kind: 'znear' })),
     ];
     for (const [f, list] of trackIssues(t, label, frames, undefined, num)) {
       for (const i of list) {
@@ -858,6 +864,158 @@ Mất khoảng 1–5 phút (hàng trăm MB); số liệu đã tính vẫn giữ.
     setStartFrame(frame);
     openAtRef.current = frame;
     openReview();
+  };
+  /** Xoay 180° (đảo ngược hướng yaw) cho một object theo chuỗi frame ('all' / trống = toàn bộ, hoặc '12', '10-30', '5,12'). */
+  const rotateObject180 = (num: number, frameSpec = '') => {
+    if (!data || !work) return;
+    const t = work.tracks[num - 1];
+    if (!t) { setToast(`Không tìm thấy object #${num}.`); return; }
+    const s = frameSpec.trim().toLowerCase();
+    let filter: Set<number> | undefined;
+    if (s && s !== 'all' && s !== '*') {
+      filter = new Set<number>();
+      for (const part of s.split(',')) {
+        const p = part.trim();
+        if (!p) continue;
+        if (p.includes('-')) {
+          const [a, b] = p.split('-', 2).map((x) => Number(x.trim()));
+          if (Number.isInteger(a) && Number.isInteger(b)) {
+            for (let f = Math.min(a!, b!); f <= Math.max(a!, b!); f++) filter.add(f);
+          }
+        } else {
+          const f = Number(p);
+          if (Number.isInteger(f)) filter.add(f);
+        }
+      }
+      if (!filter.size) { setToast('Chuỗi frame không hợp lệ (ví dụ hợp lệ: all, 15, 10-30, 5,12).'); return; }
+    }
+    const r = rotateKeyframes180(t, undefined, undefined, filter);
+    if (!r.frames.length) { setToast(`Object #${clientIdOf(work.tracks, num)}: không có frame nào phù hợp để xoay 180°.`); return; }
+    dispatch({ t: 'track', idx: num - 1, track: r.track, frames: r.frames });
+    shiftStore.edit(data.job.id, num);
+    setToast(`Object #${clientIdOf(work.tracks, num)}: đã xoay 180° cho ${r.frames.length} frame (${r.frames.length > 8 ? `${r.frames.slice(0, 8).join(', ')}…` : r.frames.join(', ')}). Hoàn tác được (Ctrl+Z).`);
+  };
+  /**
+   * Căn cho cao độ ĐÁY (`z − sz/2`) của nhiều box (`targetSpec`: '5m' = mọi box trong bán kính 5 m quanh gốc, hoặc danh sách ID hiển thị '15,18,22')
+   * bằng đúng cao độ đáy của box gốc (`baseNum`) theo chuỗi frame (`frameSpec`: 'all' / trống = toàn bộ, hoặc '12', '10-30', '5,12').
+   */
+  const alignMultiBottomZ = (baseNum: number, targetSpec: string, frameSpec = '', mode: AlignZMode = 'move') => {
+    if (!data || !work) return;
+    const baseTrack = work.tracks[baseNum - 1];
+    if (!baseTrack) { setToast(`Không tìm thấy box gốc #${baseNum}.`); return; }
+    const s = frameSpec.trim().toLowerCase();
+    let filter: Set<number> | undefined;
+    if (s && s !== 'all' && s !== '*') {
+      filter = new Set<number>();
+      for (const part of s.split(',')) {
+        const p = part.trim();
+        if (!p) continue;
+        if (p.includes('-')) {
+          const [a, b] = p.split('-', 2).map((x) => Number(x.trim()));
+          if (Number.isInteger(a) && Number.isInteger(b)) {
+            for (let f = Math.min(a!, b!); f <= Math.max(a!, b!); f++) filter.add(f);
+          }
+        } else {
+          const f = Number(p);
+          if (Number.isInteger(f)) filter.add(f);
+        }
+      }
+      if (!filter.size) { setToast('Chuỗi frame không hợp lệ (ví dụ hợp lệ: all, 15, 10-30, 5,12).'); return; }
+    }
+    const ts = targetSpec.trim().toLowerCase();
+    const targetNums = new Set<number>();
+    const { start_frame: start, stop_frame: stop } = data.job;
+    if (!ts || ts === '5m' || ts === 'near' || ts === 'quanh') {
+      const scanFrames = filter && filter.size > 0 ? [...filter] : Array.from({ length: stop - start + 1 }, (_, i) => start + i);
+      for (const f of scanFrames) {
+        const bc = stateAt(baseTrack, f).cuboid;
+        if (!bc) continue;
+        for (let i = 0; i < work.tracks.length; i++) {
+          if (i + 1 === baseNum) continue;
+          const tc = stateAt(work.tracks[i]!, f).cuboid;
+          if (tc && Math.hypot(tc.x - bc.x, tc.y - bc.y) <= NEARBY_MAX_DIST) targetNums.add(i + 1);
+        }
+      }
+    } else {
+      for (const part of ts.split(',')) {
+        const p = part.trim().replace(/^#/, '');
+        if (!p) continue;
+        if (p.includes('-')) {
+          const [a, b] = p.split('-', 2).map((x) => Number(x.trim().replace(/^#/, '')));
+          if (Number.isInteger(a) && Number.isInteger(b)) {
+            for (let cid = Math.min(a!, b!); cid <= Math.max(a!, b!); cid++) {
+              const n = numOfClientId(work.tracks, cid) ?? (cid >= 1 && cid <= work.tracks.length ? cid : null);
+              if (n !== null && n !== baseNum) targetNums.add(n);
+            }
+          }
+        } else {
+          const cid = Number(p);
+          if (Number.isInteger(cid) && cid > 0) {
+            const n = numOfClientId(work.tracks, cid) ?? (cid <= work.tracks.length ? cid : null);
+            if (n !== null && n !== baseNum) targetNums.add(n);
+          }
+        }
+      }
+    }
+    if (!targetNums.size) {
+      setToast(`Không tìm thấy box đích nào để căn theo gốc #${clientIdOf(work.tracks, baseNum)} (nhập '5m' hoặc danh sách ID như '12,15,18').`);
+      return;
+    }
+    const updatedIds: number[] = [];
+    const pointWarns: string[] = [];
+    let totalFrames = 0;
+    for (const tgtNum of targetNums) {
+      const tgtTrack = work.tracks[tgtNum - 1];
+      if (!tgtTrack) continue;
+      // Nếu chỉ định các frame cụ thể mà xung quanh đang dùng '5m', chỉ căn ở những frame thuộc phạm vi; với danh sách ID cụ thể thì căn ở mọi frame chỉ định.
+      let effFilter = filter;
+      if (!ts || ts === '5m' || ts === 'near' || ts === 'quanh') {
+        const scanFrames = filter && filter.size > 0 ? [...filter] : Array.from({ length: stop - start + 1 }, (_, i) => start + i);
+        const nearFrames = new Set<number>();
+        for (const f of scanFrames) {
+          const bc = stateAt(baseTrack, f).cuboid, tc = stateAt(tgtTrack, f).cuboid;
+          if (bc && tc && Math.hypot(tc.x - bc.x, tc.y - bc.y) <= NEARBY_MAX_DIST) nearFrames.add(f);
+        }
+        if (!nearFrames.size) continue;
+        if (filter && filter.size > 0) effFilter = nearFrames;
+      }
+      const labelName = data.labels.find((l) => l.id === tgtTrack.label_id)?.name ?? '';
+      let ownDyn: boolean | null = null;
+      try { const v = kv.get(`cvla-dyn:${data.job.id}:${tgtNum}`); if (v === '1') ownDyn = true; else if (v === '0') ownDyn = false; } catch { /* bỏ qua */ }
+      const fixedSize = ownDyn !== null ? !ownDyn : ((SIZE_SYNC.fn ? SIZE_SYNC.fn(tgtTrack, labelName, tgtNum) : false) || classKey(labelName) === 'vehicle');
+      const r = alignTrackBottomZ(baseTrack, tgtTrack, start, stop, effFilter, mode, fixedSize);
+      if (r.frames.length) {
+        if (mode === 'move') {
+          let worst: { f: number; cur: number; afterMove: number; afterResize: number; lost: number } | null = null;
+          for (const f of r.frames) {
+            const pc = pointClouds.peek(f);
+            const bc = pc ? stateAt(baseTrack, f).cuboid : null;
+            const tc = pc ? stateAt(tgtTrack, f).cuboid : null;
+            if (!pc || !bc || !tc) continue;
+            const chk = evalAlignBottomZPoints(pc, tc, bc.z - bc.sz / 2);
+            if (chk.warnMove && (!worst || chk.lostMove > worst.lost)) {
+              worst = { f, cur: chk.cur, afterMove: chk.afterMove, afterResize: chk.afterResize, lost: chk.lostMove };
+            }
+          }
+          if (worst) {
+            pointWarns.push(`#${clientIdOf(work.tracks, tgtNum)} f${worst.f} (${worst.cur}→${worst.afterMove} pt${worst.afterResize > worst.afterMove ? `, ↕:${worst.afterResize} pt` : ''})`);
+          }
+        }
+        dispatch({ t: 'track', idx: tgtNum - 1, track: r.track, frames: r.frames });
+        shiftStore.edit(data.job.id, tgtNum);
+        updatedIds.push(clientIdOf(work.tracks, tgtNum));
+        totalFrames += r.frames.length;
+      }
+    }
+    if (!updatedIds.length) {
+      setToast(`Các box đích đã có đáy z bằng gốc #${clientIdOf(work.tracks, baseNum)} (hoặc không có frame chung).`);
+      return;
+    }
+    const verb = mode === 'resize' ? 'tăng chiều cao khớp đáy z (giữ mặt trên)' : 'căn đáy z';
+    const warnSuffix = pointWarns.length
+      ? ` · ⚠ Dời box làm mất điểm ở ${pointWarns.slice(0, 3).join(', ')}${pointWarns.length > 3 ? '…' : ''} — Ctrl+Z để hoàn tác và thử "↕ Tăng chiều cao =z"!`
+      : '';
+    setToast(`Đã ${verb} của ${updatedIds.length} box (#${updatedIds.join(', #')}) bằng gốc #${clientIdOf(work.tracks, baseNum)} (${totalFrames} lượt frame). Hoàn tác được (Ctrl+Z).${warnSuffix}`);
   };
 
   /** Xóa object do tool tạo: trong nháp thì bỏ khỏi nháp; đã upload thì mở hộp thoại xóa trên CVAT (chỉ ID trong sổ của tool). */
@@ -1146,7 +1304,7 @@ Tải lại sẽ bỏ nháp.`, confirmLabel: 'Bỏ nháp và tải lại', dange
       )}
       {data && work && tab === 'objects' && (
         <ObjectTable
-          jobId={data.job.id} locked={lockedIds} onLock={lockBaseline} onUnlock={unlockBaseline} onRelocate={(n) => { void relocateLate(n); }} onDelete={deleteMade} flagsOf={objectFlags} onOutside={(n, k) => { void outsideFlagged(n, k); }} onAcceptHints={acceptHints} onIgnoreMotion={ignoreMotionAll} onOpenAt={openAtFrame} rows={rows} hints={attrHints} overlapFrames={overlapFrames} overlapPairs={overlapPairs} incomplete={passView.incomplete}
+          jobId={data.job.id} locked={lockedIds} onLock={lockBaseline} onUnlock={unlockBaseline} onRelocate={(n) => { void relocateLate(n); }} onDelete={deleteMade} flagsOf={objectFlags} onOutside={(n, k) => { void outsideFlagged(n, k); }} onAcceptHints={acceptHints} onIgnoreMotion={ignoreMotionAll} onOpenAt={openAtFrame} onRotate180={rotateObject180} onAlignZ={alignMultiBottomZ} rows={rows} hints={attrHints} overlapFrames={overlapFrames} overlapPairs={overlapPairs} nearbyZMap={nearbyZMap} incomplete={passView.incomplete}
           tracks={work.tracks} labels={data.labels} start={data.job.start_frame} stop={data.job.stop_frame} cvatFrame={focus?.frame ?? null}
           selectedNum={selectedNum} onSelect={selectFromTool}
           onOpen={(num) => {
@@ -1173,6 +1331,7 @@ Tải lại sẽ bỏ nháp.`, confirmLabel: 'Bỏ nháp và tải lại', dange
           onSel={(f) => { selFrameRef.current = f; }}
           onHoverFrame={(f) => { hoverFrameRef.current = f; }}
           onFocusFrame={(f) => { selFrameRef.current = f; hoverFrameRef.current = f; focusRef.current(); }}
+          onAlignZ={alignMultiBottomZ}
           onView={(f) => {
             viewFrames.current = f;
             if (f.length) setStartFrame(f[0]!);

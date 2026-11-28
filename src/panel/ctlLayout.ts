@@ -7,14 +7,13 @@ export type CtlLayout = LayoutRow[];
 export type DropSide = 'l' | 'r' | 't' | 'b';
 
 /** Id các nhóm (khớp `<Group id>` trong BatchReview). */
-export const GROUP_IDS = ['3', '4', '5', '1', '6', '2'];
+export const GROUP_IDS = ['6', '3', '5'];
 export const W_MIN = 0.1, W_MAX = 20;
 export const H_MIN = 40, H_MAX = 2000;
 
 export const DEFAULT_LAYOUT: CtlLayout = [
-  { ids: ['3', '4'], w: [1, 1], h: null },
-  { ids: ['5', '1'], w: [1, 1], h: null },
-  { ids: ['6', '2'], w: [1, 1.5], h: null },
+  { ids: ['6'], w: [1], h: null },
+  { ids: ['3', '5'], w: [1.5, 1], h: null },
 ];
 
 const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
